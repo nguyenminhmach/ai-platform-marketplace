@@ -5,6 +5,7 @@
 // Tablet/Desktop: panel neo góc dưới phải.
 
 import { useEffect, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -20,6 +21,16 @@ const SUGGESTED_QUESTIONS = [
 const WELCOME = "Em chào anh/chị 👋 Em là trợ lý AI của AI Marketplace. Anh/chị cần em hỗ trợ gì ạ?";
 
 export default function Chatbot() {
+  // SỬA (phản hồi thật user: "1 nửa vòng tròn bên dưới nghiêng về bên phải không có phản xạ với chuột" —
+  // sau nhiều lần kiểm chứng thuật toán bắt chuột của vòng xoay ĐÚNG (test đi test lại không ra lỗi),
+  // phát hiện ra nút chat nổi này mới là thủ phạm thật: `fixed bottom-5 right-5 z-[9999]` — gắn cứng ở
+  // góc dưới-phải của TOÀN TRANG (không phải trong khung 3D), z-index cực cao, đè lên MỌI THỨ kể cả
+  // canvas 3D. Tuỳ kích thước cửa sổ, góc này trùng đúng vùng cung màu cyan của vòng xoay, chặn mất toàn
+  // bộ sự kiện chuột ở đó trước khi chạm tới canvas — đúng y hệt triệu chứng "nửa dưới-phải không phản
+  // xạ" lặp lại nhiều lần. Trang "3D Builder" cần toàn quyền bắt chuột trên canvas để thao tác chính xác,
+  // nên ẩn hẳn nút chat nổi khi đang ở trang này (không ảnh hưởng các trang khác).
+  const pathname = usePathname();
+  const hidden = pathname?.startsWith("/3d-builder");
   const [open, setOpen] = useState(false);
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
@@ -113,6 +124,10 @@ export default function Chatbot() {
       send(input);
     }
   }
+
+  // Đặt SAU mọi hook (đúng quy tắc Hooks — không return sớm trước khi hook chạy xong) — xem ghi chú ở
+  // khai báo `hidden` phía trên.
+  if (hidden) return null;
 
   return (
     <>
