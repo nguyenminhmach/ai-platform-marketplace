@@ -9,6 +9,7 @@ import {
   type PositionedCharacter,
   type LocationPositionStage3DHandle,
   type CameraTransformInfo,
+  type PathTransformInfo,
 } from "@/components/LocationPositionStage3D";
 import { LightSphereModal, type LightSettings } from "@/components/story-video/LightSphereModal";
 import { MotionThumbnail } from "@/components/MotionThumbnail";
@@ -154,6 +155,18 @@ const CAMERA_MOVE_PRESETS: CameraMovePreset[] = [
   { key: "dolly-in", label: "Dolly in" },
 ];
 
+// SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: dropdown chọn model "GPT/Claude/Qwen 3.8 Flash" cạnh
+// thanh prompt — xác nhận "có" muốn thêm) — danh sách model THẬT đã dùng chỗ khác trong chính dự án này
+// (xem lib/ai-router.ts/lib/story-video.ts — "google/gemini-3-flash-preview" là model MẶC ĐỊNH route
+// ai-scene-plan đang dùng, "openai/gpt-5.1"/"anthropic/claude-sonnet-4.6" dùng cho các tác vụ khác đã xác
+// nhận hoạt động), KHÔNG bịa ID model mới chưa kiểm chứng (API route validate lại đúng danh sách này,
+// khách không tự gõ được model string tuỳ ý qua request).
+const SCENE_PROMPT_MODELS = [
+  { id: "google/gemini-3-flash-preview", label: "Gemini Flash" },
+  { id: "openai/gpt-5.1", label: "GPT-5.1" },
+  { id: "anthropic/claude-sonnet-4.6", label: "Claude Sonnet" },
+] as const;
+
 // SỬA (phản hồi thật user: "ô nhân vật bên trái sao không có hình đại diện" — lúc đầu chưa có ảnh dựng
 // sẵn cho X Bot/Y Bot, 4 thẻ rơi về icon-người-chung + màu riêng) — đã render ảnh thật qua Blender
 // headless (bust-shot, nền trong suốt, canh khung GIỐNG HỆT style 4 ảnh Mixamo cũ — xem
@@ -206,6 +219,12 @@ type CharacterTransform = {
   scaleX: number;
   scaleY: number;
   scaleZ: number;
+  // SỬA (phản hồi thật user, "Facing: Path/Original") — xem ghi chú đầy đủ ở CameraTransformInfo.pathFacing
+  // (LocationPositionStage3D.tsx).
+  pathFacing: "path" | "original";
+  // SỬA (phản hồi thật user, "gắn cố định lên path") — xem ghi chú đầy đủ ở CameraTransformInfo.pathLocked
+  // (LocationPositionStage3D.tsx).
+  pathLocked: boolean;
 };
 
 // SỬA (phản hồi thật user, gửi ảnh mẫu panel đồ vật: bảng màu nhanh 9 ô tròn cạnh ô color picker) — màu
@@ -263,6 +282,17 @@ export default function ThreeDBuilderClient() {
   const [buildingBlockout, setBuildingBlockout] = useState(false);
   const [bgError, setBgError] = useState<string | null>(null);
 
+  // SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: thanh prompt "Create a 3D scene from an uploaded
+  // image" — xác nhận qua AskUserQuestion: AI phân tích ảnh + prompt để TỰ đặt nhân vật/camera, xem
+  // handleScenePromptSubmit + app/api/story-video/ai-scene-plan/route.ts) — state riêng cho thanh prompt
+  // dưới cùng, tách khỏi background chính (khách có thể đã có sẵn ảnh bối cảnh rồi, chỉ cần gõ prompt mà
+  // không tải ảnh mới — dùng lại backgroundUrl hiện có trong trường hợp đó).
+  const [scenePromptText, setScenePromptText] = useState("");
+  const [scenePromptImageFile, setScenePromptImageFile] = useState<File | null>(null);
+  const [scenePromptModel, setScenePromptModel] = useState<string>(SCENE_PROMPT_MODELS[0].id);
+  const [scenePromptLoading, setScenePromptLoading] = useState(false);
+  const [scenePromptError, setScenePromptError] = useState<string | null>(null);
+
   const [characters, setCharacters] = useState<PositionedCharacter[]>([]);
   const nextCharIdRef = useRef(1);
 
@@ -280,6 +310,16 @@ export default function ThreeDBuilderClient() {
   const [renamingChar, setRenamingChar] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const selectedChar = characters.find((c) => c.url === selectedCharacterUrl) ?? null;
+  // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Apply to / Select target / Select from viewport"
+  // của topview.ai — "hãy làm 2 cái này") — trạng thái path ĐANG CHỌN + nhân vật đang gán làm đích, báo
+  // ngược từ LocationPositionStage3D qua onPathSelect/onPathTargetChange (cùng pattern selectedCharacterUrl
+  // ở trên) — để dựng panel "Apply to" bên phải khi path được chọn.
+  const [pathSelected, setPathSelected] = useState(false);
+  const [pathTargetUrl, setPathTargetUrl] = useState<string | null>(null);
+  // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Transform" kiểu topview.ai — "làm thông số của
+  // path") — Position/Rotation/Scale LIVE của path đang chọn, báo ngược qua onPathTransformChange, cùng
+  // pattern selectedTransform/selectedCameraTransform ở trên.
+  const [pathTransform, setPathTransform] = useState<PathTransformInfo | null>(null);
   // SỬA (phản hồi thật user: "xây dựng tính năng Motions") — tên clip đang phát CHO TỪNG nhân vật (key =
   // characterUrl, null = không phát gì/đứng yên bind pose) — chỉ để TÔ MÀU đúng nút đang active trên UI,
   // nguồn sự thật thật sự (mixer đang chạy clip nào) nằm trong LocationPositionStage3D qua
@@ -370,6 +410,45 @@ export default function ThreeDBuilderClient() {
   // dạng lớp phủ toàn màn hình, có nút đóng. Từ md trở lên giữ NGUYÊN bố cục 3 cột cũ, không đổi gì.
   const [mobileDrawer, setMobileDrawer] = useState<"none" | "left" | "right">("none");
 
+  // SỬA (phản hồi thật user: thêm thanh prompt AI dàn cảnh — xem handleScenePromptSubmit) — tách phần
+  // "tải ảnh lên + dựng khối 3D (depth/mask/horizonY)" ra khỏi handleBackgroundFile thành 1 hàm dùng
+  // chung, vì thanh prompt AI cũng cần CHÍNH XÁC quy trình này khi khách đính kèm ảnh mới. Luôn cập nhật
+  // state background/depth/mask/horizonY (để khung 3D + panel bên phải phản ánh đúng), trả về publicUrl
+  // cho nơi gọi dùng tiếp (vd gọi AI scene-plan). Ném lỗi ra ngoài — nơi gọi tự quyết định hiển thị ở
+  // đâu (bgError hay scenePromptError) thay vì hàm này tự set cứng vào 1 chỗ.
+  async function uploadAndBlockoutBackground(file: File): Promise<string> {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
+    setBackgroundUrl(publicUrl);
+
+    // Thử lấy cache trước (GET, không tốn tiền AI) — chỉ gọi POST (có thể tốn tiền) nếu ảnh này
+    // chưa từng "Dựng khối 3D" trước đó, y hệt cách VideoTuYTuongClient.tsx đang làm.
+    const cacheRes = await fetch(`/api/story-video/location-blockout?imageUrl=${encodeURIComponent(publicUrl)}`);
+    const cached = await cacheRes.json();
+    if (cached?.depthImageUrl || cached?.groundMaskUrl) {
+      setDepthImageUrl(cached.depthImageUrl ?? null);
+      setGroundMaskUrl(cached.groundMaskUrl ?? null);
+      setHorizonY(typeof cached.horizonY === "number" ? cached.horizonY : 0.5);
+    } else {
+      const res = await fetch("/api/story-video/location-blockout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageUrl: publicUrl }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Dựng khối 3D thất bại");
+      setDepthImageUrl(data.depthImageUrl ?? null);
+      setGroundMaskUrl(data.groundMaskUrl ?? null);
+      setHorizonY(typeof data.horizonY === "number" ? data.horizonY : 0.5);
+    }
+    return publicUrl;
+  }
+
   async function handleBackgroundFile(file: File) {
     if (!user) {
       setBgError("Vui lòng đăng nhập trước");
@@ -378,35 +457,7 @@ export default function ThreeDBuilderClient() {
     setBgError(null);
     setBuildingBlockout(true);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      });
-      const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
-      setBackgroundUrl(publicUrl);
-
-      // Thử lấy cache trước (GET, không tốn tiền AI) — chỉ gọi POST (có thể tốn tiền) nếu ảnh này
-      // chưa từng "Dựng khối 3D" trước đó, y hệt cách VideoTuYTuongClient.tsx đang làm.
-      const cacheRes = await fetch(`/api/story-video/location-blockout?imageUrl=${encodeURIComponent(publicUrl)}`);
-      const cached = await cacheRes.json();
-      if (cached?.depthImageUrl || cached?.groundMaskUrl) {
-        setDepthImageUrl(cached.depthImageUrl ?? null);
-        setGroundMaskUrl(cached.groundMaskUrl ?? null);
-        setHorizonY(typeof cached.horizonY === "number" ? cached.horizonY : 0.5);
-      } else {
-        const res = await fetch("/api/story-video/location-blockout", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ imageUrl: publicUrl }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error ?? "Dựng khối 3D thất bại");
-        setDepthImageUrl(data.depthImageUrl ?? null);
-        setGroundMaskUrl(data.groundMaskUrl ?? null);
-        setHorizonY(typeof data.horizonY === "number" ? data.horizonY : 0.5);
-      }
+      await uploadAndBlockoutBackground(file);
     } catch (err) {
       setBgError(err instanceof Error ? err.message : "Có lỗi xảy ra");
     } finally {
@@ -414,24 +465,87 @@ export default function ThreeDBuilderClient() {
     }
   }
 
-  function addCharacter(preset: CharacterPreset) {
+  // SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: thanh prompt "Create a 3D scene from an uploaded
+  // image" — xác nhận qua AskUserQuestion: AI phân tích ảnh + prompt để TỰ đặt nhân vật/camera theo
+  // đúng prompt, xem app/api/story-video/ai-scene-plan/route.ts) — bấm gửi trên thanh dưới cùng:
+  // 1) có ảnh mới đính kèm thì tải lên + dựng khối 3D (dùng lại uploadAndBlockoutBackground ở trên);
+  //    không có ảnh mới thì dùng lại backgroundUrl đang có sẵn (khách chỉ muốn gõ thêm prompt cho ảnh
+  //    đã tải trước đó).
+  // 2) gọi AI scene-plan với đúng ảnh đó + prompt text.
+  // 3) với mỗi nhân vật AI trả về: tìm preset khớp tên loại, thêm vào cảnh ĐÚNG toạ độ AI chọn, rồi gán
+  //    động tác (nếu có) — phải ĐỢI 1 nhịp (setTimeout) để LocationPositionStage3D kịp dựng xong
+  //    mannequin + tải model (effect "Dựng lại mannequin" chạy sau khi characters state cập nhật, là
+  //    bất đồng bộ, gọi setCharacterMotion ngay lập tức sẽ không tìm thấy mixer nào cả).
+  // 4) có gợi ý camera thì áp dụng luôn qua handleApplyCamera.
+  async function handleScenePromptSubmit() {
+    if (!user) {
+      setScenePromptError("Vui lòng đăng nhập trước");
+      return;
+    }
+    if (!scenePromptImageFile && !backgroundUrl) {
+      setScenePromptError("Cần tải lên 1 ảnh trước (hoặc đã có ảnh bối cảnh sẵn)");
+      return;
+    }
+    setScenePromptError(null);
+    setScenePromptLoading(true);
+    try {
+      const imageUrl = scenePromptImageFile ? await uploadAndBlockoutBackground(scenePromptImageFile) : (backgroundUrl as string);
+
+      const res = await fetch("/api/story-video/ai-scene-plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageUrl, prompt: scenePromptText, model: scenePromptModel }),
+      });
+      const plan = await res.json();
+      if (!res.ok) throw new Error(plan.error ?? "AI không dựng được cảnh, thử lại");
+
+      const addedUrls: { url: string; motion: string | null }[] = [];
+      for (const spec of plan.characters ?? []) {
+        const preset = allCharacterPresets.find((p) => p.label === spec.type) ?? allCharacterPresets[0];
+        const url = addCharacterAt(preset, spec.x, spec.y);
+        addedUrls.push({ url, motion: spec.motion ?? null });
+      }
+      if (addedUrls.some((a) => a.motion)) {
+        setTimeout(() => {
+          for (const { url, motion } of addedUrls) {
+            if (!motion) continue;
+            stageRef.current?.setCharacterMotion(url, motion);
+            setActiveMotionByChar((prev) => ({ ...prev, [url]: motion }));
+          }
+        }, 1200);
+      }
+      if (plan.camera) {
+        const camPreset = CAMERA_PRESETS.find((c) => c.label === plan.camera);
+        if (camPreset) handleApplyCamera(camPreset);
+      }
+      setScenePromptText("");
+      setScenePromptImageFile(null);
+    } catch (err) {
+      setScenePromptError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    } finally {
+      setScenePromptLoading(false);
+    }
+  }
+
+  // SỬA (phản hồi thật user: "AI phân tích ảnh để tự đặt nhân vật theo đúng prompt" — xem
+  // handleScenePromptSubmit) — tách riêng phần "thêm nhân vật tại toạ độ x/y bất kỳ" ra khỏi addCharacter
+  // (trước đây LUÔN cố định x=0.5,y=0.75) để dùng chung được cho cả 2 nơi: bấm chọn preset ở sidebar
+  // (giữ nguyên hành vi cũ, đứng giữa thảm) VÀ AI đặt theo toạ độ tự tính từ ảnh. Trả về url vừa tạo để
+  // nơi gọi (AI flow) tiện gắn thêm động tác ngay sau đó.
+  function addCharacterAt(preset: CharacterPreset, x: number, y: number): string {
     const id = nextCharIdRef.current++;
-    // SỬA (phản hồi thật user: "mặc định khi chọn nhân vật thì nhân vật đứng tại tâm của thảm 3D") —
-    // x=0.5,y=0.75 quy đúng ra world X=0, độ sâu Z≈-2.5 (chính giữa thảm 5x5, xem y2DToDepth ở
-    // LocationPositionStage3D.tsx với horizonY mặc định 0.5, DEPTH_SCALE=2.5: depth=((1-0.5)*2.5)/
-    // (0.75-0.5)-2.5=2.5, world Z=-2.5 — đúng giữa khoảng -5..0). Nhiều nhân vật thêm liên tiếp sẽ chồng
-    // đúng tâm, khách tự kéo gizmo ra nếu muốn tách — đúng hành vi khách yêu cầu, không tự dàn hàng nữa.
+    const url = `3d-builder-${preset.key}-${id}`;
     setCharacters((prev) => [
       ...prev,
       {
         // url chỉ dùng làm KHOÁ định danh nội bộ, phải DUY NHẤT cho mỗi nhân vật đã đặt, kể cả trùng
         // preset, nên gắn thêm số đếm tăng dần.
-        url: `3d-builder-${preset.key}-${id}`,
+        url,
         name: `${preset.label}_${id}`,
         color: preset.color,
         modelUrl: preset.modelUrl,
-        x: 0.5,
-        y: 0.75,
+        x,
+        y,
         showLabel: characterLabels,
         // SỬA (phản hồi thật user: "thanh niên"/"trẻ em" giờ dùng CHUNG model X Bot với "Nam", chỉ khác
         // tỉ lệ ban đầu — xem CHARACTER_PRESETS.scale) — đặt sẵn scaleX/Y/Z = preset.scale lúc vừa thêm
@@ -441,6 +555,19 @@ export default function ThreeDBuilderClient() {
         ...(preset.rawScale ? { rawScale: true } : {}),
       },
     ]);
+    return url;
+  }
+  function addCharacter(preset: CharacterPreset) {
+    // SỬA (phản hồi thật user: "nhân vật 2 khi xuất hiện không chồng lên vị trí của nhân vật 1" — ĐẢO
+    // NGƯỢC quyết định cũ "chồng đúng tâm, khách tự kéo ra nếu muốn tách") — nhân vật ĐẦU TIÊN vẫn đứng
+    // đúng tâm thảm (x=0.5) như cũ, nhưng từ nhân vật THỨ 2 trở đi tự dàn sang 2 bên luân phiên (phải rồi
+    // tới trái, xa dần tâm mỗi 2 người) để không bao giờ chồng khít lên nhân vật đứng trước — y giữ
+    // nguyên 0.75 (cùng hàng, chỉ tách theo chiều ngang x). Dùng characters.length HIỆN TẠI (trước khi
+    // thêm người mới) để tính thứ tự — nhân vật thứ N (N=1,2,3...) nhận offset ±0.09×ceil(N/2).
+    const index = characters.length; // 0 = nhân vật đầu tiên
+    const step = 0.09; // ~0.45 world unit mỗi bước — đủ tách 2 nhân vật đứng cạnh nhau không chồng người
+    const offsetX = index === 0 ? 0 : (index % 2 === 1 ? 1 : -1) * Math.ceil(index / 2) * step;
+    addCharacterAt(preset, Math.max(0.05, Math.min(0.95, 0.5 + offsetX)), 0.75);
   }
 
   function removeCharacter(url: string) {
@@ -477,6 +604,23 @@ export default function ThreeDBuilderClient() {
   }
   function handleCharacterShowLabel(url: string, showLabel: boolean) {
     setCharacters((prev) => prev.map((c) => (c.url === url ? { ...c, showLabel } : c)));
+  }
+  // SỬA (phản hồi thật user: "khi nhấn vào Original chưa được" — xem ghi chú đầy đủ ở
+  // PositionedCharacter.pathFacing bên LocationPositionStage3D.tsx) — lưu LẠI pathFacing vào state cha,
+  // cùng pattern handleCharacterShowLabel ở trên — bắt buộc phải qua đây (không chỉ set userData bên
+  // trong), nếu không field này mất sạch ngay lần "Dựng lại mannequin" kế tiếp.
+  function handleCharacterPathFacing(url: string, facing: "path" | "original") {
+    setCharacters((prev) => prev.map((c) => (c.url === url ? { ...c, pathFacing: facing } : c)));
+  }
+  // SỬA (phản hồi thật user: "Original nhân vật không trả về ban đầu") — lưu lại snapshot rotationY chụp
+  // lúc path lần đầu can thiệp, cùng pattern handleCharacterPathFacing ở trên.
+  function handleCharacterPreFacingRotation(url: string, rotationY: number) {
+    setCharacters((prev) => prev.map((c) => (c.url === url && c.preFacingRotationY === undefined ? { ...c, preFacingRotationY: rotationY } : c)));
+  }
+  // SỬA (phản hồi thật user: "gắn cố định lên path, 1 nút mới kéo ra được") — lưu lại khoá/mở khoá, cùng
+  // pattern handleCharacterPathFacing ở trên.
+  function handleCharacterPathLocked(url: string, locked: boolean) {
+    setCharacters((prev) => prev.map((c) => (c.url === url ? { ...c, pathLocked: locked } : c)));
   }
   // SỬA (phản hồi thật user, panel thông số nhân vật: "làm luôn Material") — lưu màu tint mới, giống hệt
   // pattern handleCharacterShowLabel — đổi `characters` state là đủ, effect "Dựng lại mannequin" bên
@@ -575,6 +719,36 @@ export default function ThreeDBuilderClient() {
   }
   function setCameraRotationZDeg(v: number) {
     if (selectedCameraId) stageRef.current?.setCameraTransform(selectedCameraId, { rotationZDeg: v });
+  }
+  // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Transform" kiểu topview.ai — "làm thông số của
+  // path") — gõ số Position/Rotation/Scale trong panel Transform của path, cùng pattern setCameraPosition*
+  // ở trên nhưng gọi setPathTransform (không cần id, path dùng chung 1 selection duy nhất tại 1 thời điểm).
+  function setPathPositionX(v: number) {
+    stageRef.current?.setPathTransform({ positionX: v });
+  }
+  function setPathPositionY(v: number) {
+    stageRef.current?.setPathTransform({ positionY: v });
+  }
+  function setPathPositionZ(v: number) {
+    stageRef.current?.setPathTransform({ positionZ: v });
+  }
+  function setPathRotationXDeg(v: number) {
+    stageRef.current?.setPathTransform({ rotationXDeg: v });
+  }
+  function setPathRotationYDeg(v: number) {
+    stageRef.current?.setPathTransform({ rotationYDeg: v });
+  }
+  function setPathRotationZDeg(v: number) {
+    stageRef.current?.setPathTransform({ rotationZDeg: v });
+  }
+  function setPathScaleX(v: number) {
+    stageRef.current?.setPathTransform({ scaleX: v });
+  }
+  function setPathScaleY(v: number) {
+    stageRef.current?.setPathTransform({ scaleY: v });
+  }
+  function setPathScaleZ(v: number) {
+    stageRef.current?.setPathTransform({ scaleZ: v });
   }
   function setCameraFocalLength(v: number) {
     if (selectedCameraId) stageRef.current?.setCameraLens(selectedCameraId, { focalLengthMm: v });
@@ -681,6 +855,24 @@ export default function ThreeDBuilderClient() {
     const next = { x: selectedTransform.scaleX, y: selectedTransform.scaleY, z: selectedTransform.scaleZ };
     next[axis] = safe;
     handleCharacterScale(selectedChar.url, next);
+  }
+  // SỬA (phản hồi thật user, "Facing: Path/Original") — đổi chế độ xoay mặt của nhân vật/camera khi đứng
+  // trên path, cùng pattern setScaleAxis ở trên nhưng gọi thẳng stageRef (không cần đọc/ghi state trung
+  // gian — giá trị hiện tại luôn đọc từ selectedTransform/selectedCameraTransform.pathFacing, báo ngược
+  // qua reportTransform/reportCameraTransform bên trong setPathFacing).
+  function setCharacterPathFacing(url: string, facing: "path" | "original") {
+    stageRef.current?.setPathFacing(url, facing);
+  }
+  function setCameraPathFacing(id: string, facing: "path" | "original") {
+    stageRef.current?.setPathFacing(id, facing);
+  }
+  // SỬA (phản hồi thật user: "gắn cố định lên path, 1 nút mới kéo ra được") — cùng pattern setCharacterPathFacing/
+  // setCameraPathFacing ở trên.
+  function setCharacterPathLocked(url: string, locked: boolean) {
+    stageRef.current?.setPathLocked(url, locked);
+  }
+  function setCameraPathLocked(id: string, locked: boolean) {
+    stageRef.current?.setPathLocked(id, locked);
   }
   function startRenameChar() {
     if (!selectedChar) return;
@@ -1208,6 +1400,51 @@ export default function ThreeDBuilderClient() {
             </div>
           </div>
 
+          {/* SỬA (phản hồi thật user, gửi ảnh mẫu "Facing: Path/Original" — "khi đã chọn nhân vật hay
+              camera đứng trên path rồi làm chức năng path và original") — chỉ có ý nghĩa khi nhân vật này
+              ĐANG được gán làm đích của 1 path (xem pathTargetUrl) — ẩn khi chưa gán đích, tránh toggle vô
+              nghĩa hiện sẵn gây khó hiểu. KHÔNG kèm điều kiện pathSelected — bấm chọn nhân vật để xem panel
+              này tự động BỎ CHỌN path (xem handlePointerDown bên LocationPositionStage3D.tsx), nên lúc đang
+              xem đúng panel cần hiện toggle thì pathSelected luôn false, gán thêm điều kiện đó sẽ ẩn mất
+              toggle ngay khi cần dùng nhất. "Path" = tự xoay theo tiếp tuyến path ngay lúc đặt vào điểm
+              đầu; "Original" = giữ nguyên hướng xoay đang có.
+              */}
+          {pathTargetUrl === selectedChar.url && (
+            <div className="mb-4 flex items-center justify-between">
+              <p className="text-[11px] text-zinc-500">Facing</p>
+              <div className="flex items-center gap-1.5">
+                <div className="flex overflow-hidden rounded-lg border border-zinc-700">
+                  {(["path", "original"] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setCharacterPathFacing(selectedChar.url, f)}
+                      className={`px-3 py-1 text-xs capitalize ${
+                        (selectedTransform?.pathFacing ?? "path") === f
+                          ? "bg-fuchsia-500 text-white"
+                          : "bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {f === "path" ? "Path" : "Original"}
+                    </button>
+                  ))}
+                </div>
+                {/* SỬA (phản hồi thật user: "đã gán lên path thì gắn cố định — dùng tay cầm kéo ra, buông
+                    chuột lại trở về vị trí cũ — làm 1 nút bên cạnh nút Path, chỉ khi nhấn mới kéo ra được")
+                    — mặc định khoá (🔒): kéo tay cầm RIÊNG của nhân vật xong buông tay thì tự quay về đúng
+                    điểm đầu path. Bấm mở khoá (🔓) thì kéo xong giữ nguyên như bình thường. */}
+                <button
+                  type="button"
+                  onClick={() => setCharacterPathLocked(selectedChar.url, !(selectedTransform?.pathLocked ?? true))}
+                  title={(selectedTransform?.pathLocked ?? true) ? "Đang khoá vào path — bấm để mở khoá, kéo tự do" : "Đang mở khoá — bấm để khoá lại vào path"}
+                  className="rounded-lg border border-zinc-700 px-2 py-1 text-xs text-zinc-300 hover:border-fuchsia-500"
+                >
+                  {(selectedTransform?.pathLocked ?? true) ? "🔒" : "🔓"}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* SỬA (phản hồi thật user: "làm luôn Material" — hệ thống chưa có kho texture/PBR để làm
               material editor đầy đủ, nên làm đúng mức khả thi nhất: 1 màu TINT nhân đè lên toàn bộ vật
               liệu model (giữ nguyên hoạ tiết/texture gốc, chỉ ngả màu) — xem chỗ áp dụng thật ở
@@ -1282,6 +1519,101 @@ export default function ThreeDBuilderClient() {
           )}
         </>
       )}
+    </>
+  ) : null;
+
+  // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Apply to / Select target / Select from viewport"
+  // của topview.ai — "hãy làm 2 cái này") — panel THAY THẾ rightPanelBody khi đang CHỌN 1 path (bấm trúng
+  // đường vẽ đã lưu, xem onPathSelect) — ưu tiên THẤP hơn characterPanelBody (xem thứ tự
+  // `cameraPanelBody ?? characterPanelBody ?? pathPanelBody ?? rightPanelBody` bên dưới), vì chọn 1 nhân
+  // vật sẽ tự bỏ chọn path (xem handlePointerDown bên LocationPositionStage3D.tsx) nên 2 panel không bao
+  // giờ cùng hiện 1 lúc trong thực tế — thứ tự chỉ để chắc chắn, không ảnh hưởng hành vi thường ngày.
+  // "Select target" = chọn qua dropdown liệt kê TOÀN BỘ nhân vật đang có trong cảnh (characters, state đã
+  // có sẵn ở component này); "Select from viewport" = bấm nút rồi bấm thẳng vào nhân vật trong khung 3D —
+  // 2 cách khác nhau để làm CÙNG 1 việc (gán đích), không phải 2 chức năng riêng.
+  const pathPanelBody = pathSelected ? (
+    <>
+      <div className="mb-4 flex items-center justify-between gap-2">
+        <span className="text-sm font-semibold text-zinc-100">Path 1</span>
+        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-400">Path</span>
+      </div>
+
+      <section className="mb-5">
+        <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Apply to</h3>
+        <p className="mb-1 text-[11px] text-zinc-500">Select target</p>
+        <select
+          value={pathTargetUrl ?? ""}
+          onChange={(e) => stageRef.current?.setPathTarget(e.target.value || null)}
+          className="mb-2 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 focus:border-fuchsia-500 focus:outline-none"
+        >
+          <option value="">Select object</option>
+          {/* SỬA (phản hồi thật user: "nhân vật hay camera, ta chọn cái nào thì cái đó lập tức chuyển đến
+              vị trí điểm đầu của path" — trước đây dropdown chỉ liệt kê characters, camera KHÔNG chọn được
+              làm đích — characterUrl/cameraList.id dùng CHUNG 1 namespace id (xem findCharacterGroupByUrl/
+              findCameraGroup bên LocationPositionStage3D.tsx), nên gộp cả 2 nhóm vào cùng 1 dropdown này). */}
+          {characters.length > 0 && (
+            <optgroup label="Nhân vật">
+              {characters.map((c) => (
+                <option key={c.url} value={c.url}>
+                  {c.name}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {cameraList.length > 0 && (
+            <optgroup label="Camera">
+              {cameraList.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
+        <button
+          type="button"
+          onClick={() => stageRef.current?.enterPathTargetPickMode()}
+          className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500"
+        >
+          Select from viewport
+        </button>
+      </section>
+
+      {/* SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Transform" kiểu topview.ai — "làm thông số
+          của path") — Position = centroid hiện tại (gõ số = dời cả path theo delta); Rotation/Scale = lũy
+          kế quanh centroid kể từ lúc path được vẽ (xem pathTransformRef/setPathTransform bên
+          LocationPositionStage3D.tsx) — cùng pattern Transform của nhân vật/camera, không có khoá tỉ lệ
+          Scale (3 trục độc lập, giống camera, path không có lý do bắt buộc giữ tỉ lệ vuông). */}
+      <section>
+        <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Transform</h3>
+
+        <div className="mb-3">
+          <p className="mb-1 text-[11px] text-zinc-500">Position</p>
+          <div className="grid grid-cols-3 gap-1.5">
+            <TransformNumberField axis="X" value={pathTransform?.positionX ?? 0} onCommit={setPathPositionX} step={0.1} />
+            <TransformNumberField axis="Y" value={pathTransform?.positionY ?? 0} onCommit={setPathPositionY} step={0.1} />
+            <TransformNumberField axis="Z" value={pathTransform?.positionZ ?? 0} onCommit={setPathPositionZ} step={0.1} />
+          </div>
+        </div>
+
+        <div className="mb-3">
+          <p className="mb-1 text-[11px] text-zinc-500">Rotation</p>
+          <div className="grid grid-cols-3 gap-1.5">
+            <TransformNumberField axis="X" value={((pathTransform?.rotationX ?? 0) * 180) / Math.PI} onCommit={setPathRotationXDeg} step={1} />
+            <TransformNumberField axis="Y" value={((pathTransform?.rotationY ?? 0) * 180) / Math.PI} onCommit={setPathRotationYDeg} step={1} />
+            <TransformNumberField axis="Z" value={((pathTransform?.rotationZ ?? 0) * 180) / Math.PI} onCommit={setPathRotationZDeg} step={1} />
+          </div>
+        </div>
+
+        <div>
+          <p className="mb-1 text-[11px] text-zinc-500">Scale</p>
+          <div className="grid grid-cols-3 gap-1.5">
+            <TransformNumberField axis="X" value={pathTransform?.scaleX ?? 1} onCommit={setPathScaleX} step={0.05} />
+            <TransformNumberField axis="Y" value={pathTransform?.scaleY ?? 1} onCommit={setPathScaleY} step={0.05} />
+            <TransformNumberField axis="Z" value={pathTransform?.scaleZ ?? 1} onCommit={setPathScaleZ} step={0.05} />
+          </div>
+        </div>
+      </section>
     </>
   ) : null;
 
@@ -1368,6 +1700,42 @@ export default function ThreeDBuilderClient() {
           />
         </div>
       </section>
+
+      {/* SỬA (phản hồi thật user, "Facing: Path/Original") — xem ghi chú đầy đủ ở khối tương tự bên panel
+          nhân vật phía trên (KHÔNG kèm điều kiện pathSelected, cùng lý do). */}
+      {pathTargetUrl === selectedCameraId && (
+        <section className="mb-4 flex items-center justify-between">
+          <p className="text-[11px] text-zinc-500">Facing</p>
+          <div className="flex items-center gap-1.5">
+            <div className="flex overflow-hidden rounded-lg border border-zinc-700">
+              {(["path", "original"] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => selectedCameraId && setCameraPathFacing(selectedCameraId, f)}
+                  className={`px-3 py-1 text-xs capitalize ${
+                    (selectedCameraTransform?.pathFacing ?? "path") === f
+                      ? "bg-fuchsia-500 text-white"
+                      : "bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {f === "path" ? "Path" : "Original"}
+                </button>
+              ))}
+            </div>
+            {/* SỬA (phản hồi thật user: "gắn cố định lên path, 1 nút bên cạnh nút Path mới kéo ra được") —
+                xem ghi chú đầy đủ ở khối tương tự bên panel nhân vật phía trên. */}
+            <button
+              type="button"
+              onClick={() => selectedCameraId && setCameraPathLocked(selectedCameraId, !(selectedCameraTransform?.pathLocked ?? true))}
+              title={(selectedCameraTransform?.pathLocked ?? true) ? "Đang khoá vào path — bấm để mở khoá, kéo tự do" : "Đang mở khoá — bấm để khoá lại vào path"}
+              className="rounded-lg border border-zinc-700 px-2 py-1 text-xs text-zinc-300 hover:border-fuchsia-500"
+            >
+              {(selectedCameraTransform?.pathLocked ?? true) ? "🔒" : "🔓"}
+            </button>
+          </div>
+        </section>
+      )}
 
       <section className="mb-4">
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Lens</h3>
@@ -1521,7 +1889,11 @@ export default function ThreeDBuilderClient() {
             onCharacterRotateZ={handleCharacterRotateZ}
             onCharacterElevate={handleCharacterElevate}
             onCharacterScale={handleCharacterScale}
+            onCharacterPathFacing={handleCharacterPathFacing}
+            onCharacterPreFacingRotation={handleCharacterPreFacingRotation}
+            onCharacterPathLocked={handleCharacterPathLocked}
             onCharacterSelect={handleCharacterSelect}
+            onCharacterDeleteRequest={removeCharacter}
             onCharacterTransform={handleCharacterTransform}
             onCanvasReady={(canvas) => {
               canvasRef.current = canvas;
@@ -1537,46 +1909,102 @@ export default function ThreeDBuilderClient() {
             motionPanelMirrorAvailable={mirrorAvailable}
             onMotionPanelChange={applyMotion}
             onMotionPanelStop={handleMotionPanelStop}
+            onPathSelect={setPathSelected}
+            onPathTargetChange={setPathTargetUrl}
+            onPathTransformChange={setPathTransform}
           />
-          {!backgroundUrl && !buildingBlockout && (
-            <label className="absolute left-1/2 top-4 flex -translate-x-1/2 cursor-pointer items-center gap-2 rounded-full border border-zinc-700 bg-zinc-900/90 px-4 py-2 text-xs text-zinc-300 hover:border-fuchsia-500 hover:text-zinc-100">
-              <span>🖼</span>
-              <span>Bấm để chọn ảnh bối cảnh (tuỳ chọn)</span>
-              <input
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) handleBackgroundFile(file);
-                }}
-              />
-            </label>
-          )}
+          {/* SỬA (phản hồi thật user, gửi ảnh chụp: "bỏ dòng này đi" — bỏ hẳn nút nổi "Bấm để chọn ảnh
+              bối cảnh" giữa khung 3D — panel BÊN PHẢI (mục "Background", xem rightPanelBody) đã có sẵn
+              đúng chức năng này ("Chưa có ảnh bối cảnh — bấm để thêm"), không mất tính năng gì cả. */}
           {buildingBlockout && (
             <div className="absolute inset-0 flex items-center justify-center bg-black/60 text-sm text-zinc-300">
               Đang dựng khối 3D từ ảnh bối cảnh...
             </div>
           )}
           {bgError && (
-            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 rounded-lg border border-red-900/60 bg-red-950/80 px-3 py-1.5 text-xs text-red-300">
+            <div className="absolute bottom-20 left-1/2 -translate-x-1/2 rounded-lg border border-red-900/60 bg-red-950/80 px-3 py-1.5 text-xs text-red-300">
               {bgError}
             </div>
           )}
+
+          {/* Thanh prompt AI dàn cảnh — SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: "cho ô viết
+              prompt lên trên khung 3D đi và cho ngắn thôi") — trước đây là 1 <footer> riêng, full-width,
+              nằm NGOÀI/dưới khung 3D — giờ chuyển vào NỔI absolute ngay bên trong khung 3D (giống đúng
+              bố cục ảnh mẫu: thanh prompt nổi gần đáy khung nhìn, không chiếm hẳn 1 dải full-width), bề
+              rộng giới hạn (max-w-xl) + canh giữa, thay vì kéo dài hết chiều ngang như cũ. ẨN trên di
+              động (hidden md:flex, giữ nguyên quyết định cũ — ngăn kéo "left"/"right" lo phần đó). */}
+          {scenePromptError && (
+            <p className="absolute bottom-16 left-1/2 hidden w-full max-w-xl -translate-x-1/2 px-4 text-center text-xs text-red-400 md:block">
+              {scenePromptError}
+            </p>
+          )}
+          <div className="absolute bottom-4 left-1/2 hidden w-full max-w-xl -translate-x-1/2 items-center gap-2 px-4 md:flex">
+            <label
+              className={`flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg border bg-zinc-950/90 ${
+                scenePromptImageFile ? "border-fuchsia-500 text-fuchsia-400" : "border-zinc-700 text-zinc-400 hover:border-fuchsia-500 hover:text-fuchsia-400"
+              }`}
+              title={scenePromptImageFile ? scenePromptImageFile.name : "Đính kèm ảnh"}
+            >
+              🖼
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    setScenePromptImageFile(file);
+                    setScenePromptError(null);
+                  }
+                }}
+              />
+            </label>
+            <input
+              type="text"
+              value={scenePromptText}
+              onChange={(e) => setScenePromptText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !scenePromptLoading) handleScenePromptSubmit();
+              }}
+              placeholder={
+                scenePromptImageFile
+                  ? `Đã đính kèm "${scenePromptImageFile.name}"...`
+                  : backgroundUrl
+                    ? "Mô tả cảnh muốn AI tự thêm nhân vật..."
+                    : "Đính kèm ảnh rồi mô tả cảnh muốn AI tự dựng..."
+              }
+              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950/90 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-fuchsia-500 focus:outline-none"
+            />
+            <select
+              value={scenePromptModel}
+              onChange={(e) => setScenePromptModel(e.target.value)}
+              title="Chọn model AI"
+              className="hidden shrink-0 rounded-lg border border-zinc-700 bg-zinc-950/90 px-2 py-2 text-xs text-zinc-300 focus:border-fuchsia-500 focus:outline-none sm:block"
+            >
+              {SCENE_PROMPT_MODELS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleScenePromptSubmit}
+              disabled={scenePromptLoading || (!scenePromptImageFile && !backgroundUrl)}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-fuchsia-600 text-white hover:bg-fuchsia-500 disabled:cursor-not-allowed disabled:opacity-40"
+              title="Gửi"
+            >
+              {scenePromptLoading ? "…" : "↑"}
+            </button>
+          </div>
         </div>
 
         {/* Cột phải — thông số. ẨN HẲN dưới md, xem ngăn kéo "right" ở cuối file. */}
         <div className="hidden w-80 shrink-0 overflow-y-auto border-l border-zinc-800 p-4 text-sm md:block">
           {cameraPreviewSection}
-          {cameraPanelBody ?? characterPanelBody ?? rightPanelBody}
+          {cameraPanelBody ?? characterPanelBody ?? pathPanelBody ?? rightPanelBody}
         </div>
       </div>
-
-      {/* Thanh dưới cùng desktop — placeholder, chưa làm (xem kế hoạch: Motions/timeline là việc sau).
-          ẨN trên di động, nhường chỗ cho thanh tab ngang thay thế bên dưới. */}
-      <footer className="hidden h-14 shrink-0 items-center gap-3 border-t border-zinc-800 px-4 text-xs text-zinc-600 md:flex">
-        <span>Timeline — sắp ra mắt</span>
-      </footer>
 
       {/* Thanh tab ngang DƯỚI CÙNG — chỉ hiện trên di động (dưới md), thay cho dải icon dọc bên trái vốn
           chiếm quá nhiều chiều rộng màn hình hẹp. Bấm vào 1 tab mở ngăn kéo toàn màn hình tương ứng. */}
@@ -1629,7 +2057,7 @@ export default function ThreeDBuilderClient() {
                 lúc tranh nhau 1 callback ref — quay lại ĐÚNG lỗi rò rỉ renderer/context vừa sửa. Ngăn kéo di
                 động tạm thời không có ô "Camera preview" trực tiếp (vẫn đủ dropdown/Transform/Lens/Look-at
                 để chỉnh); xem preview đầy đủ qua cột desktop. */}
-            {mobileDrawer === "left" ? leftPanelBody : (cameraPanelBody ?? characterPanelBody ?? rightPanelBody)}
+            {mobileDrawer === "left" ? leftPanelBody : (cameraPanelBody ?? characterPanelBody ?? pathPanelBody ?? rightPanelBody)}
           </div>
         </div>
       )}
