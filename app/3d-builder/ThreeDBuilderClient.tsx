@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/auth-context";
 import { uploadImageDirect } from "@/lib/upload-direct";
 import {
@@ -21,11 +22,17 @@ import { MotionThumbnail } from "@/components/MotionThumbnail";
 // (dựng khối 3D + đặt/kéo nhân vật), LightSphereModal (chỉnh ánh sáng), pipeline "Dựng khối 3D" (depth +
 // ground mask qua /api/story-video/location-blockout) — không viết lại logic 3D/Fal.ai nào từ đầu.
 
-type LeftTab = "objects" | "characters" | "props" | "cameras" | "camera-moves" | "motions";
+type LeftTab = "objects" | "characters" | "pose-library" | "props" | "cameras" | "camera-moves" | "motions";
 
+// SỬA (phản hồi thật user: gửi ảnh khoanh đỏ sidebar trái, "cho nút thư viện dáng nằm ngay dưới nút
+// Character, nút này luôn hiện không cần chọn nhân vật xuất hiện trong lưới 3D mới hiện lên") — thêm mục
+// "Thư viện dáng" NGAY DƯỚI "Characters" trong danh sách tab sidebar trái, LUÔN hiện như mọi tab khác
+// (Objects/Props/Cameras/...), khác hẳn trước đây khi nó chỉ là 1 sub-tab ẩn bên trong panel riêng của 1
+// nhân vật đang chọn.
 const LEFT_TABS: { key: LeftTab; label: string; icon: string }[] = [
   { key: "objects", label: "Objects", icon: "◇" },
   { key: "characters", label: "Characters", icon: "☺" },
+  { key: "pose-library", label: "Thư viện dáng", icon: "🧍" },
   { key: "props", label: "Props", icon: "⚑" },
   { key: "cameras", label: "Cameras", icon: "⌘" },
   { key: "camera-moves", label: "Camera moves", icon: "▶" },
@@ -273,6 +280,7 @@ function TransformNumberField({
 
 export default function ThreeDBuilderClient() {
   const { user } = useAuth();
+  const router = useRouter();
   const [activeTab, setActiveTab] = useState<LeftTab>("characters");
 
   const [backgroundUrl, setBackgroundUrl] = useState<string | null>(null);
@@ -281,6 +289,12 @@ export default function ThreeDBuilderClient() {
   const [horizonY, setHorizonY] = useState(0.5);
   const [buildingBlockout, setBuildingBlockout] = useState(false);
   const [bgError, setBgError] = useState<string | null>(null);
+  // SỬA (phản hồi thật user: "làm thêm nút 1 chọn vị trí") — modal xem trước ảnh 2D đã chọn, mở khi bấm
+  // "Chọn vị trí" trong panel Background; khung 3D THẬT đã luôn hiện sẵn ở giữa trang (khác hẳn trang
+  // "Video từ ý tưởng" vốn không có khung 3D thường trực, phải nhúng riêng 1 bản 3D vào trong modal) —
+  // nên modal này chỉ cần phóng to ảnh 2D để đối chiếu, không nhúng thêm 1 bản LocationPositionStage3D
+  // thứ 2 (trùng lặp, tốn tài nguyên GPU vô ích).
+  const [sceneViewerOpen, setSceneViewerOpen] = useState(false);
 
   // SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: thanh prompt "Create a 3D scene from an uploaded
   // image" — xác nhận qua AskUserQuestion: AI phân tích ảnh + prompt để TỰ đặt nhân vật/camera, xem
@@ -292,9 +306,29 @@ export default function ThreeDBuilderClient() {
   const [scenePromptModel, setScenePromptModel] = useState<string>(SCENE_PROMPT_MODELS[0].id);
   const [scenePromptLoading, setScenePromptLoading] = useState(false);
   const [scenePromptError, setScenePromptError] = useState<string | null>(null);
+  // SỬA (phản hồi thật user, khoanh đỏ 2 mũi tên trên/dưới khối prompt: "nhấn mũi tên bên dưới cho khối
+  // viết prompt trôi xuống dưới cho đến đường kẻ màu trắng ngăn khối viết prompt với character... muốn
+  // hiện hết như hiện tại thì nhấn mũi tên phần trên") — thu gọn CHỈ còn hàng chip (character/camera/
+  // màu sắc/+/model/1080/16:9) + đường kẻ phân cách, ẩn hẳn ô viết prompt + cột toggle/Tạo bên phải.
+  const [promptBarCollapsed, setPromptBarCollapsed] = useState(false);
+  // SỬA (phản hồi thật user, gửi ảnh mẫu khung timeline topview.ai, khoanh đỏ cả khung: "nhấn vào play
+  // thì ẩn ô viết prompt đi và hiện lên ô đã khoanh" — xác nhận qua AskUserQuestion: CHỈ làm GIAO DIỆN
+  // khung timeline trước (chưa ghi/kéo keyframe thật — việc đó lớn hơn hẳn, làm sau nếu cần). Bấm icon
+  // "Play animation" (xem chip thay thế "camera" phía trên) toggle hiện/ẩn khung này, thay chỗ ô viết
+  // prompt — danh sách camera/nhân vật dùng THẬT `cameraList`/`characters` đã có sẵn, không bịa dữ liệu.
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [timelinePlaying, setTimelinePlaying] = useState(false);
 
   const [characters, setCharacters] = useState<PositionedCharacter[]>([]);
   const nextCharIdRef = useRef(1);
+  // SỬA (phản hồi thật user: "khi tạo dáng xong lưu thì 2 nhân vật đúng cách nhau, sau khi lưu và vào thư
+  // viện dáng tải lên thì 2 nhân vật đè lên nhau" — addCharacter() tính offset dàn 2 bên dựa vào
+  // `characters.length` (state), nhưng spawnCharacterAndApplyPose gọi addCharacter() LIÊN TIẾP nhiều lần
+  // trong CÙNG 1 lần xử lý sự kiện (vòng lặp áp dáng nhóm) — setCharacters là bất đồng bộ/gộp đợt nên lần
+  // gọi thứ 2 vẫn đọc `characters.length` CŨ (chưa thấy nhân vật vừa thêm ở lần gọi đầu), cả 2 cùng tính ra
+  // offset 0 → đứng chồng lên nhau. Dùng 1 ref đếm riêng, tăng NGAY LẬP TỨC (đồng bộ) mỗi lần addCharacter
+  // chạy, không phụ thuộc React state nên không bị tình trạng "đọc số cũ" này nữa.
+  const addCharacterSpawnIndexRef = useRef(0);
 
   // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Properties/Transform" kiểu TopView: "bên phải màn hình
   // chưa có thông số của nhân vật") — trạng thái nhân vật ĐANG CHỌN, báo ngược từ LocationPositionStage3D
@@ -305,7 +339,6 @@ export default function ThreeDBuilderClient() {
   const [selectedCharacterUrl, setSelectedCharacterUrl] = useState<string | null>(null);
   const selectedCharacterUrlRef = useRef<string | null>(null);
   const [selectedTransform, setSelectedTransform] = useState<CharacterTransform | null>(null);
-  const [charPanelTab, setCharPanelTab] = useState<"properties" | "pose">("properties");
   const [scaleLocked, setScaleLocked] = useState(true);
   const [renamingChar, setRenamingChar] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -314,7 +347,11 @@ export default function ThreeDBuilderClient() {
   // của topview.ai — "hãy làm 2 cái này") — trạng thái path ĐANG CHỌN + nhân vật đang gán làm đích, báo
   // ngược từ LocationPositionStage3D qua onPathSelect/onPathTargetChange (cùng pattern selectedCharacterUrl
   // ở trên) — để dựng panel "Apply to" bên phải khi path được chọn.
-  const [pathSelected, setPathSelected] = useState(false);
+  // SỬA (nhiều path) — selectedPathId (id | null) thay cho boolean pathSelected cũ (chỉ đủ phân biệt "có 1
+  // path đang chọn hay không" khi toàn hệ thống chỉ có 1 path duy nhất) + pathList để vẽ sidebar "Paths đã
+  // vẽ" (chọn/xoá từng path) — xem onPathListChange/selectPathById/deletePathById trong LocationPositionStage3D.
+  const [selectedPathId, setSelectedPathId] = useState<string | null>(null);
+  const [pathList, setPathList] = useState<{ id: string; name: string; targetUrl: string | null }[]>([]);
   const [pathTargetUrl, setPathTargetUrl] = useState<string | null>(null);
   // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Transform" kiểu topview.ai — "làm thông số của
   // path") — Position/Rotation/Scale LIVE của path đang chọn, báo ngược qua onPathTransformChange, cùng
@@ -325,6 +362,17 @@ export default function ThreeDBuilderClient() {
   // nguồn sự thật thật sự (mixer đang chạy clip nào) nằm trong LocationPositionStage3D qua
   // stageRef.current.setCharacterMotion(); state này chỉ đồng bộ theo, không điều khiển ngược.
   const [activeMotionByChar, setActiveMotionByChar] = useState<Record<string, string | null>>({});
+  // SỬA (phản hồi thật user: "kéo tay nhân vật tới 1 toạ độ, cánh tay tự uốn theo, lưu lại đặt tên, gọi
+  // lại bằng tên") — poseEditActive: nhân vật ĐANG CHỌN có đang ở chế độ "chỉnh dáng tay" hay không (2 quả
+  // cầu tay cầm IK đang hiện trong khung 3D); customPoseNames: danh sách TOÀN BỘ dáng đã lưu (không gắn
+  // riêng nhân vật nào — xem onCustomPoseListChange); poseNameDraft: ô nhập tên lúc bấm "Lưu dáng".
+  const [poseEditActive, setPoseEditActive] = useState(false);
+  const [customPoseNames, setCustomPoseNames] = useState<string[]>([]);
+  const [poseNameDraft, setPoseNameDraft] = useState("");
+  // SỬA (phản hồi thật user: gửi ảnh khoanh đỏ vị trí trong khung 3D + "chuyển vị trí chức năng chỉnh
+  // dáng toàn thân sang ô màu đỏ") — "Nắm tay"/"Khớp hông"/"Khớp cổ" đã chuyển hẳn thành 1 bảng NỔI ngay
+  // trong khung 3D (xem LocationPositionStage3D.tsx, state floatingHandGripRef/floatingBodyJointRef cục
+  // bộ trong đó) — bỏ hẳn state/handler tương ứng ở đây, không còn dùng.
 
   // Model nhân vật ADMIN thêm qua app/admin/character-models/page.tsx — đọc công khai, không cần đăng
   // nhập, nối thêm vào sau 4 preset Mixamo mặc định (xem CHARACTER_PRESETS). Không có thumbUrl (không
@@ -347,6 +395,28 @@ export default function ThreeDBuilderClient() {
       .catch(() => {});
   }, []);
   const allCharacterPresets = [...CHARACTER_PRESETS, ...customPresets];
+
+  // SỬA (phản hồi thật user: "tiếp tục làm tiếp thư viện dáng") — danh sách dáng ADMIN đã lưu sẵn vào
+  // database (xem lib/custom-poses.ts/app/api/poses), đọc qua route CÔNG KHAI /api/poses — y hệt cách
+  // customPresets ở trên đọc model nhân vật admin thêm sẵn. Đây là "thư viện" DÙNG CHUNG cho mọi user,
+  // khác hẳn danh sách "Lưu dáng" cá nhân/phiên làm việc (customPoseNames, nằm ở tab Motions).
+  const [libraryPoses, setLibraryPoses] = useState<
+    { id: number; name: string; pose_data: Record<string, [number, number, number, number]>; model_url: string | null }[]
+  >([]);
+  useEffect(() => {
+    fetch("/api/poses")
+      .then((res) => res.json())
+      .then((data: { poses?: typeof libraryPoses }) => setLibraryPoses(data.poses ?? []))
+      .catch(() => {});
+  }, []);
+  // SỬA (phản hồi thật user: "khi mình nhấn vào nút thư viện dáng sẽ hiện ra 2 đường dẫn — 1 là vào nơi
+  // chứa trong máy, 2 là trong database") — tab "Thư viện dáng" giờ có 2 NGUỒN con chọn được: "database"
+  // (danh sách admin lưu sẵn, đã có — libraryPoses) và "local" (đọc trực tiếp 1 file .json khách tự chọn
+  // trên máy, chính là file đã tải xuống qua nút "Lưu dáng" trong khung 3D) — không cần qua server, đọc
+  // file ngay phía trình duyệt rồi áp thẳng lên nhân vật.
+  const [poseSourceTab, setPoseSourceTab] = useState<"local" | "database">("database");
+  const [localPoseError, setLocalPoseError] = useState<string | null>(null);
+  const localPoseFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [lightSettings, setLightSettings] = useState<LightSettings[] | null>(null);
   const [lightModalOpen, setLightModalOpen] = useState(false);
@@ -416,7 +486,15 @@ export default function ThreeDBuilderClient() {
   // state background/depth/mask/horizonY (để khung 3D + panel bên phải phản ánh đúng), trả về publicUrl
   // cho nơi gọi dùng tiếp (vd gọi AI scene-plan). Ném lỗi ra ngoài — nơi gọi tự quyết định hiển thị ở
   // đâu (bgError hay scenePromptError) thay vì hàm này tự set cứng vào 1 chỗ.
-  async function uploadAndBlockoutBackground(file: File): Promise<string> {
+  // SỬA (phản hồi thật user: "khi mình chọn ảnh bối cảnh em làm thêm nút 1 chọn vị trí 2 dựng 3d 3 đổi
+  // ảnh và khi nào nhấn chọn nút dựng 3d thì sam mới xuất hiện trên lưới 3d" — trước đây CHỌN ẢNH xong là
+  // TỰ ĐỘNG gọi luôn AI dựng khối 3D (depth + SAM ground mask), tốn phí ngay cả khi khách chỉ đang thử
+  // ảnh, chưa chắc dùng) — tách hẳn 2 bước: chọn ảnh (uploadBackgroundImageOnly, chỉ tải ảnh lên, KHÔNG
+  // gọi AI) và dựng khối 3D (buildBlockoutForBackground, chỉ chạy khi bấm nút "Dựng 3D" riêng, xem
+  // handleBuildBlockoutClick + 3 nút trong rightPanelBody). uploadAndBlockoutBackground (gộp cả 2 bước)
+  // vẫn giữ nguyên cho handleScenePromptSubmit — luồng đó cần depth/mask NGAY để AI đặt nhân vật, không
+  // decouple được.
+  async function uploadBackgroundImageOnly(file: File): Promise<string> {
     const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result as string);
@@ -425,7 +503,17 @@ export default function ThreeDBuilderClient() {
     });
     const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
     setBackgroundUrl(publicUrl);
+    // Ảnh MỚI (khác hẳn ảnh cũ) chưa chắc đã có khối 3D tương ứng — xoá sạch depth/mask cũ, chờ khách
+    // bấm "Dựng 3D" lại cho đúng ảnh này (tránh hiện nhầm khối 3D của ảnh trước). Xoá luôn cache bật/tắt
+    // (blockoutCacheRef) — cache đó thuộc về ẢNH CŨ, giữ lại sẽ khiến bấm "Dựng 3D" lần đầu cho ảnh MỚI
+    // vô tình "bật lại" nhầm khối 3D của ảnh trước thay vì gọi AI dựng đúng ảnh này.
+    setDepthImageUrl(null);
+    setGroundMaskUrl(null);
+    blockoutCacheRef.current = null;
+    return publicUrl;
+  }
 
+  async function buildBlockoutForBackground(publicUrl: string): Promise<void> {
     // Thử lấy cache trước (GET, không tốn tiền AI) — chỉ gọi POST (có thể tốn tiền) nếu ảnh này
     // chưa từng "Dựng khối 3D" trước đó, y hệt cách VideoTuYTuongClient.tsx đang làm.
     const cacheRes = await fetch(`/api/story-video/location-blockout?imageUrl=${encodeURIComponent(publicUrl)}`);
@@ -434,18 +522,23 @@ export default function ThreeDBuilderClient() {
       setDepthImageUrl(cached.depthImageUrl ?? null);
       setGroundMaskUrl(cached.groundMaskUrl ?? null);
       setHorizonY(typeof cached.horizonY === "number" ? cached.horizonY : 0.5);
-    } else {
-      const res = await fetch("/api/story-video/location-blockout", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageUrl: publicUrl }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? "Dựng khối 3D thất bại");
-      setDepthImageUrl(data.depthImageUrl ?? null);
-      setGroundMaskUrl(data.groundMaskUrl ?? null);
-      setHorizonY(typeof data.horizonY === "number" ? data.horizonY : 0.5);
+      return;
     }
+    const res = await fetch("/api/story-video/location-blockout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ imageUrl: publicUrl }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error ?? "Dựng khối 3D thất bại");
+    setDepthImageUrl(data.depthImageUrl ?? null);
+    setGroundMaskUrl(data.groundMaskUrl ?? null);
+    setHorizonY(typeof data.horizonY === "number" ? data.horizonY : 0.5);
+  }
+
+  async function uploadAndBlockoutBackground(file: File): Promise<string> {
+    const publicUrl = await uploadBackgroundImageOnly(file);
+    await buildBlockoutForBackground(publicUrl);
     return publicUrl;
   }
 
@@ -455,14 +548,76 @@ export default function ThreeDBuilderClient() {
       return;
     }
     setBgError(null);
+    // SỬA (phản hồi thật user, khoanh đỏ: "chỉ cần góc phải màn hình xuất hiện ảnh 2D thôi chứ không xuất
+    // hiện chức năng và chữ 'đang dựng bối cảnh 3D' — chức năng này chỉ làm việc khi nhấn vào nút dựng
+    // 3D" — KHÔNG bật buildingBlockout ở đây nữa (cờ đó giờ dành riêng cho handleBuildBlockoutClick, nút
+    // "Dựng 3D" thật); bật nhầm ở đây khiến overlay "Đang dựng khối 3D..." hiện SAI ngay lúc chỉ mới tải
+    // ảnh lên, trong khi chưa hề gọi AI dựng khối gì cả (uploadBackgroundImageOnly chỉ tải ảnh, không
+    // build). Chỉ tải ảnh lên là xong, đủ nhanh để không cần overlay loading riêng.
+    try {
+      await uploadBackgroundImageOnly(file);
+    } catch (err) {
+      setBgError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    }
+  }
+
+  // SỬA (phản hồi thật user, khoanh đỏ nút "Đã dựng 3D": "khi mình muốn bỏ chọn SAM hiển thị trong lưới
+  // 3D ta nhấn vào nút đã dựng 3D" — trước đây nút này bị `disabled` sau khi dựng xong, chỉ để xác nhận
+  // trạng thái, không bấm lại được. Giờ bấm lại khi ĐANG hiện (depthImageUrl/groundMaskUrl đã có) sẽ TẮT
+  // hiển thị (ẩn SAM + depth khỏi lưới 3D, về lại sàn phẳng xám) — lưu lại kết quả vừa tắt vào
+  // blockoutCacheRef để bấm lần nữa BẬT LẠI tức thì, không cần gọi lại network/AI gì cả.
+  const blockoutCacheRef = useRef<{ depthImageUrl: string | null; groundMaskUrl: string | null; horizonY: number } | null>(null);
+  async function handleBuildBlockoutClick() {
+    if (!backgroundUrl) return;
+    setBgError(null);
+    if (depthImageUrl || groundMaskUrl) {
+      // Đang HIỆN -> tắt, nhớ lại để bật lại tức thì lần bấm sau.
+      blockoutCacheRef.current = { depthImageUrl, groundMaskUrl, horizonY };
+      setDepthImageUrl(null);
+      setGroundMaskUrl(null);
+      return;
+    }
+    if (blockoutCacheRef.current) {
+      // Đang ẨN (đã dựng từ trước, chỉ tắt hiển thị) -> bật lại tức thì từ cache, không gọi lại AI.
+      setDepthImageUrl(blockoutCacheRef.current.depthImageUrl);
+      setGroundMaskUrl(blockoutCacheRef.current.groundMaskUrl);
+      setHorizonY(blockoutCacheRef.current.horizonY);
+      return;
+    }
+    // Chưa từng dựng -> gọi AI thật lần đầu.
     setBuildingBlockout(true);
     try {
-      await uploadAndBlockoutBackground(file);
+      await buildBlockoutForBackground(backgroundUrl);
     } catch (err) {
       setBgError(err instanceof Error ? err.message : "Có lỗi xảy ra");
     } finally {
       setBuildingBlockout(false);
     }
+  }
+
+  // SỬA (phản hồi thật user, gửi ảnh mũi tên đỏ chỉ vào nút ▶ + hàng Motion có pill "Nhảy": "làm chức
+  // năng play cho nhân vật khi mình chọn Motions trong lưới 3d" — xác nhận qua AskUserQuestion) — tách
+  // thành 1 hàm DÙNG CHUNG cho cả nút ▶/⏸ trong thanh công cụ timeline LẪN nút "Play animation" riêng ở
+  // hàng chip (user: "tạo lại nút play animation bên cạnh timeline" — timeline icon trước đó đã lấy mất
+  // chỗ của icon tam giác play cũ, giờ tách icon play ra làm nút RIÊNG, dùng chung đúng 1 state
+  // timelinePlaying để 2 nút luôn đồng bộ, không rời rạc). Bấm Phát → với MỌI nhân vật đang có Motion
+  // gán sẵn (activeMotionByChar) gọi lại setCharacterMotion để đảm bảo đang chạy trong lưới 3D. Bấm Dừng
+  // → gọi setCharacterMotion(url, null) cho từng nhân vật đó, về lại dáng đứng mặc định. Không đụng tới
+  // Prop (rawScale) vì Prop không có hàng Motion.
+  function handleToggleTimelinePlayback() {
+    const next = !timelinePlaying;
+    setTimelinePlaying(next);
+    characters.forEach((c) => {
+      if (c.rawScale) return;
+      const motionKey = activeMotionByChar[c.url] ?? null;
+      if (!motionKey) return;
+      stageRef.current?.setCharacterMotion(c.url, next ? motionKey : null);
+    });
+    // SỬA (phản hồi thật user, gửi ảnh 1 path đã vẽ + nhân vật đứng ở điểm đầu: "hãy làm chức năng di
+    // chuyển trên path") — cùng 1 nút Phát/Dừng giờ CŨNG cho mọi path đã gán đích tự đi (xem
+    // setPathPlaybackActive trong LocationPositionStage3D.tsx), không cần nút riêng — khớp đúng kỳ vọng
+    // "bấm Play thì mọi thứ trong cảnh chạy", đồng bộ với việc Phát/Dừng Motion ở trên.
+    stageRef.current?.setPathPlaybackActive(next);
   }
 
   // SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: thanh prompt "Create a 3D scene from an uploaded
@@ -557,21 +712,63 @@ export default function ThreeDBuilderClient() {
     ]);
     return url;
   }
-  function addCharacter(preset: CharacterPreset) {
+  function addCharacter(preset: CharacterPreset): string {
     // SỬA (phản hồi thật user: "nhân vật 2 khi xuất hiện không chồng lên vị trí của nhân vật 1" — ĐẢO
     // NGƯỢC quyết định cũ "chồng đúng tâm, khách tự kéo ra nếu muốn tách") — nhân vật ĐẦU TIÊN vẫn đứng
     // đúng tâm thảm (x=0.5) như cũ, nhưng từ nhân vật THỨ 2 trở đi tự dàn sang 2 bên luân phiên (phải rồi
     // tới trái, xa dần tâm mỗi 2 người) để không bao giờ chồng khít lên nhân vật đứng trước — y giữ
-    // nguyên 0.75 (cùng hàng, chỉ tách theo chiều ngang x). Dùng characters.length HIỆN TẠI (trước khi
-    // thêm người mới) để tính thứ tự — nhân vật thứ N (N=1,2,3...) nhận offset ±0.09×ceil(N/2).
-    const index = characters.length; // 0 = nhân vật đầu tiên
+    // nguyên 0.75 (cùng hàng, chỉ tách theo chiều ngang x).
+    // SỬA (phản hồi thật user: "2 nhân vật đè lên nhau" khi tải dáng NHÓM — dùng addCharacterSpawnIndexRef
+    // (ref đếm riêng, tăng đồng bộ) THAY VÌ characters.length (state, không cập nhật kịp giữa 2 lần gọi
+    // addCharacter liên tiếp trong cùng 1 vòng lặp) để tính thứ tự — xem khai báo ref để biết đầy đủ lý do.
+    const index = addCharacterSpawnIndexRef.current++; // 0 = nhân vật đầu tiên
     const step = 0.09; // ~0.45 world unit mỗi bước — đủ tách 2 nhân vật đứng cạnh nhau không chồng người
     const offsetX = index === 0 ? 0 : (index % 2 === 1 ? 1 : -1) * Math.ceil(index / 2) * step;
-    addCharacterAt(preset, Math.max(0.05, Math.min(0.95, 0.5 + offsetX)), 0.75);
+    return addCharacterAt(preset, Math.max(0.05, Math.min(0.95, 0.5 + offsetX)), 0.75);
   }
 
   function removeCharacter(url: string) {
+    // SỬA (phản hồi thật user: gửi ảnh "khi xóa nhân vật mà bảng này vẫn còn" — bảng "CHỈNH DÁNG TOÀN
+    // THÂN (IK)" bị bỏ quên, không tự tắt khi chính nhân vật đang chỉnh/đang chọn bị xoá khỏi cảnh — xoá
+    // xong khung 3D trống trơn nhưng bảng nổi vẫn hiện, vì nó chỉ đóng qua đúng 1 đường (handleCharacterSelect,
+    // xem comment ở đó) mà việc xoá nhân vật trước giờ không hề gọi tới. Tái dùng ĐÚNG handleCharacterSelect(null)
+    // (đã tự lo thoát "chỉnh dáng tay"/xoá selectedTransform/renamingChar) khi nhân vật bị xoá CHÍNH LÀ nhân
+    // vật đang chọn — không ảnh hưởng gì khi xoá 1 nhân vật KHÁC (không đang chọn/đang chỉnh).
+    if (selectedCharacterUrlRef.current === url) handleCharacterSelect(null);
     setCharacters((prev) => prev.filter((c) => c.url !== url));
+  }
+
+  // SỬA (phản hồi thật user: "làm thêm nút gộp nhân vật... muốn gộp 2 nhân vật lại với nhau" — xác nhận
+  // qua AskUserQuestion: gộp = di chuyển/xoay CÙNG NHAU như 1 khối) — bấm tên 1 nhân vật KHÁC trong danh
+  // sách để gộp/tách: nhân vật đang chọn chưa có nhóm thì sinh groupId MỚI gán cho cả 2; đã có nhóm thì
+  // người mới bấm gia nhập ĐÚNG groupId đó; bấm lại đúng người đã CÙNG nhóm thì tách riêng người đó ra
+  // (nếu nhóm chỉ còn lại đúng 1 người thì xoá luôn groupId của người đó — "nhóm 1 người" vô nghĩa).
+  function toggleGroupMember(otherUrl: string) {
+    if (!selectedChar) return;
+    const myGroupId = selectedChar.groupId;
+    const other = characters.find((c) => c.url === otherUrl);
+    if (!other) return;
+    if (myGroupId && other.groupId === myGroupId) {
+      setCharacters((prev) => {
+        const updated = prev.map((c) => (c.url === otherUrl ? { ...c, groupId: undefined } : c));
+        const remaining = updated.filter((c) => c.groupId === myGroupId);
+        return remaining.length === 1 ? updated.map((c) => (c.groupId === myGroupId ? { ...c, groupId: undefined } : c)) : updated;
+      });
+      return;
+    }
+    const groupId = myGroupId ?? `group-${selectedChar.url}-${Date.now()}`;
+    setCharacters((prev) => prev.map((c) => (c.url === selectedChar.url || c.url === otherUrl ? { ...c, groupId } : c)));
+  }
+  // "Tách nhóm" — rời khỏi nhóm hiện tại của nhân vật đang chọn; nếu chỉ còn lại đúng 1 người thì xoá
+  // luôn groupId của người đó (cùng lý do ở toggleGroupMember).
+  function leaveGroup() {
+    if (!selectedChar?.groupId) return;
+    const gid = selectedChar.groupId;
+    setCharacters((prev) => {
+      const updated = prev.map((c) => (c.url === selectedChar.url ? { ...c, groupId: undefined } : c));
+      const remaining = updated.filter((c) => c.groupId === gid);
+      return remaining.length === 1 ? updated.map((c) => (c.groupId === gid ? { ...c, groupId: undefined } : c)) : updated;
+    });
   }
 
   function handleCharacterMove(url: string, pos: { x: number; y: number }) {
@@ -595,6 +792,15 @@ export default function ThreeDBuilderClient() {
   // lại elevationY để không mất khi dựng lại mannequin (xem PositionedCharacter.elevationY).
   function handleCharacterElevate(url: string, elevationY: number) {
     setCharacters((prev) => prev.map((c) => (c.url === url ? { ...c, elevationY } : c)));
+  }
+
+  // SỬA (phản hồi thật user, gửi ảnh Thanh niên_1 đứng lệch hẳn khỏi path sau khi kéo — xem ghi chú đầy
+  // đủ ở LocationPositionStage3D.tsx: PositionedCharacter.pathWorldX/pathWorldZ + onCharacterWorldXZ) —
+  // lưu world X/Z TUYỆT ĐỐI khi nhân vật đang bị 1 path (được gán làm đích) kéo đi, KHÔNG qua x2D/y2D như
+  // handleCharacterMove bên dưới (vốn CLAMP [0,1], mất thông tin khi path kéo ra ngoài phạm vi lưới chuẩn
+  // — chính là root cause khiến nhân vật "giật" sai chỗ mỗi khi effect dựng lại mannequin chạy lại).
+  function handleCharacterWorldXZ(url: string, worldX: number, worldZ: number) {
+    setCharacters((prev) => prev.map((c) => (c.url === url ? { ...c, pathWorldX: worldX, pathWorldZ: worldZ } : c)));
   }
 
   // SỬA (phản hồi thật user, panel thông số nhân vật) — lưu lại tỉ lệ co giãn mới (gõ số ở panel, không
@@ -636,8 +842,11 @@ export default function ThreeDBuilderClient() {
   function handlePlaceOnGround(url: string) {
     handleCharacterElevate(url, 0);
   }
+  // SỬA (phản hồi thật user: gửi video tham khảo topview.ai — "Place on object" giờ bật chế độ chờ, bấm
+  // TRÚNG 1 vật trong khung 3D sau đó mới thật sự đặt lên — xem enterPlaceOnObjectPickMode bên
+  // LocationPositionStage3D.tsx (banner "Chọn 1 vật... Huỷ (Esc)" tự hiện trong khung 3D).
   function handlePlaceOnObject(url: string) {
-    stageRef.current?.placeOnObjectBelow(url);
+    stageRef.current?.enterPlaceOnObjectPickMode(url);
   }
 
   // SỬA (phản hồi thật user, panel "Cameras") — "Current view" (azimuthDeg=null) không gọi gì cả, giữ
@@ -722,33 +931,34 @@ export default function ThreeDBuilderClient() {
   }
   // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Transform" kiểu topview.ai — "làm thông số của
   // path") — gõ số Position/Rotation/Scale trong panel Transform của path, cùng pattern setCameraPosition*
-  // ở trên nhưng gọi setPathTransform (không cần id, path dùng chung 1 selection duy nhất tại 1 thời điểm).
+  // ở trên nhưng gọi setPathTransform. SỬA (nhiều path) — luôn áp dụng lên ĐÚNG path đang chọn
+  // (selectedPathId), vì panel Transform chỉ hiện khi có 1 path đang chọn (xem pathPanelBody).
   function setPathPositionX(v: number) {
-    stageRef.current?.setPathTransform({ positionX: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { positionX: v });
   }
   function setPathPositionY(v: number) {
-    stageRef.current?.setPathTransform({ positionY: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { positionY: v });
   }
   function setPathPositionZ(v: number) {
-    stageRef.current?.setPathTransform({ positionZ: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { positionZ: v });
   }
   function setPathRotationXDeg(v: number) {
-    stageRef.current?.setPathTransform({ rotationXDeg: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { rotationXDeg: v });
   }
   function setPathRotationYDeg(v: number) {
-    stageRef.current?.setPathTransform({ rotationYDeg: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { rotationYDeg: v });
   }
   function setPathRotationZDeg(v: number) {
-    stageRef.current?.setPathTransform({ rotationZDeg: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { rotationZDeg: v });
   }
   function setPathScaleX(v: number) {
-    stageRef.current?.setPathTransform({ scaleX: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { scaleX: v });
   }
   function setPathScaleY(v: number) {
-    stageRef.current?.setPathTransform({ scaleY: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { scaleY: v });
   }
   function setPathScaleZ(v: number) {
-    stageRef.current?.setPathTransform({ scaleZ: v });
+    if (selectedPathId) stageRef.current?.setPathTransform(selectedPathId, { scaleZ: v });
   }
   function setCameraFocalLength(v: number) {
     if (selectedCameraId) stageRef.current?.setCameraLens(selectedCameraId, { focalLengthMm: v });
@@ -777,6 +987,13 @@ export default function ThreeDBuilderClient() {
       stageRef.current?.setCameraLookAt(selectedCameraId, null);
     }
   }
+  // SỬA (phản hồi thật user, gửi video mẫu topview.ai: panel "Look-at" có "Select target" dropdown — thay
+  // vì CHỈ gõ tay X/Y/Z) — chọn 1 nhân vật/camera khác làm đích Look-at, cùng tinh thần setPathTarget ở
+  // panel Path (dropdown liệt kê characters + cameraList gộp chung 1 namespace id).
+  function setCameraLookAtTargetUrl(targetUrl: string | null) {
+    if (!selectedCameraId) return;
+    stageRef.current?.setCameraLookAtTarget(selectedCameraId, targetUrl);
+  }
 
   // SỬA (cùng lý do trên) — LocationPositionStage3D báo ngược mỗi khi khách chọn/bỏ chọn 1 nhân vật, để
   // hiện đúng panel thông số bên phải (xem characterPanelBody). Khi bỏ chọn (url=null), xoá luôn
@@ -785,8 +1002,14 @@ export default function ThreeDBuilderClient() {
     selectedCharacterUrlRef.current = url;
     setSelectedCharacterUrl(url);
     if (!url) setSelectedTransform(null);
-    setCharPanelTab("properties");
     setRenamingChar(false);
+    // SỬA (chỉnh dáng tay IK) — chọn nhân vật khác (hoặc bỏ chọn hẳn) thì tự thoát chế độ "chỉnh dáng tay"
+    // của nhân vật CŨ, tránh để lại 2 quả cầu tay cầm lơ lửng vô chủ trong khung 3D lúc đang xem/chọn chỗ
+    // khác — cùng tinh thần reset renamingChar ngay phía trên.
+    if (poseEditActive) {
+      stageRef.current?.exitHandPoseMode();
+      setPoseEditActive(false);
+    }
     // SỬA (cùng lý do ở handleCameraSelect) — chọn 1 nhân vật thì chắc chắn KHÔNG còn camera nào đang
     // gắn gizmo nữa, xoá state camera đang chọn để cameraPanelBody (ưu tiên cao hơn) không còn hiện SAI.
     if (url) {
@@ -1043,6 +1266,36 @@ export default function ThreeDBuilderClient() {
     setActiveMotionByChar((prev) => ({ ...prev, [selectedChar.url]: null }));
     setMotionParams(null);
   };
+  // SỬA (phản hồi thật user: "nhấp vào nhân vật, góc trên-trái khung 3D hiện nút Motions, bấm vào đó nó
+  // sáng lên, xong bấm lại để hoàn thành thì mờ đi" — nút BẬT/TẮT giờ nổi NGAY trong khung 3D (xem
+  // LocationPositionStage3D.tsx, tự quản lý bên trong đó), không còn nút riêng trong panel này nữa — chỉ
+  // còn LẮNG NGHE báo ngược qua onPoseEditChange để biết lúc nào hiện/ẩn phần "Lưu dáng"/danh sách dáng đã
+  // lưu bên dưới, đồng bộ UI "Dừng"/nút động tác active (bật pose-edit tự dừng hẳn clip animation đang
+  // phát bên trong enterHandPoseMode).
+  const handlePoseEditChange = (active: boolean) => {
+    setPoseEditActive(active);
+    if (active && selectedChar) {
+      setActiveMotionByChar((prev) => ({ ...prev, [selectedChar.url]: null }));
+      setMotionParams(null);
+    }
+  };
+  const handleSavePose = () => {
+    const name = poseNameDraft.trim();
+    if (!selectedChar || !name) return;
+    stageRef.current?.saveCurrentPoseAs(selectedChar.url, name);
+    setPoseNameDraft("");
+  };
+  // Áp dáng đã lưu lên nhân vật ĐANG CHỌN — applyCustomPose bên trong cũng tự dừng clip animation đang
+  // phát (cùng lý do handleTogglePoseEdit), đồng bộ lại UI y hệt.
+  const handleApplyPose = (name: string) => {
+    if (!selectedChar) return;
+    stageRef.current?.applyCustomPose(selectedChar.url, name);
+    setActiveMotionByChar((prev) => ({ ...prev, [selectedChar.url]: null }));
+    setMotionParams(null);
+  };
+  const handleDeletePose = (name: string) => {
+    stageRef.current?.deleteCustomPose(name);
+  };
   const motionsPanelBody = (
     () => {
       // SỬA (phản hồi thật user: "khi nhấp chuột vào motions là các hình ảnh chuyển động hiện ra ngay,
@@ -1064,6 +1317,56 @@ export default function ThreeDBuilderClient() {
       }
       return (
         <>
+          {/* SỬA (phản hồi thật user: gửi ảnh khoanh đỏ vị trí trong khung 3D + "chuyển vị trí chức năng
+              chỉnh dáng toàn thân sang ô màu đỏ") — tiêu đề + hướng dẫn + "Nắm tay"/"Khớp hông"/"Khớp cổ"
+              đã chuyển hẳn thành 1 bảng NỔI ngay trong khung 3D (xem LocationPositionStage3D.tsx) — ở đây
+              chỉ còn lại ô "Lưu dáng"/danh sách dáng đã lưu, vẫn thuộc sidebar trái như cũ (user không yêu
+              cầu dời phần này). */}
+          {selectedChar && (
+            <section className="mb-4 border-b border-zinc-800 pb-3">
+              {poseEditActive && (
+                <div className="mt-2 flex gap-1.5">
+                  <input
+                    type="text"
+                    value={poseNameDraft}
+                    onChange={(e) => setPoseNameDraft(e.target.value)}
+                    placeholder="Đặt tên dáng..."
+                    className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 focus:border-fuchsia-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSavePose}
+                    disabled={!poseNameDraft.trim()}
+                    className="shrink-0 rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-fuchsia-500 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Lưu dáng
+                  </button>
+                </div>
+              )}
+              {customPoseNames.length > 0 && (
+                <ul className="mt-2 space-y-1.5">
+                  {customPoseNames.map((name) => (
+                    <li
+                      key={name}
+                      className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-1.5 text-xs text-zinc-300"
+                    >
+                      <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={() => handleApplyPose(name)}>
+                        <span className="truncate">{name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeletePose(name)}
+                        className="shrink-0 text-zinc-500 hover:text-red-400"
+                        title="Xoá dáng"
+                      >
+                        ✕
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
           <p className="mb-3 text-xs text-zinc-500">
             {selectedChar ? (
               <>Động tác cho &quot;{selectedChar.name}&quot;</>
@@ -1105,62 +1408,6 @@ export default function ThreeDBuilderClient() {
       );
     }
   )();
-
-  // Nội dung panel trái (Characters/Props/...) — tách riêng để dùng chung cho cả cột cố định desktop LẪN
-  // ngăn kéo toàn màn hình trên di động, không viết 2 lần.
-  const leftPanelBody =
-    activeTab === "characters" ? (
-      renderAddItemsPanel("Characters", "Add Characters", allCharacterPresets)
-    ) : activeTab === "props" ? (
-      renderAddItemsPanel("Props", "Add Props", PROP_PRESETS)
-    ) : activeTab === "cameras" ? (
-      <>
-        <p className="mb-3 text-xs text-zinc-500">All</p>
-        <div className="grid grid-cols-2 gap-3">
-          {CAMERA_PRESETS.map((preset) => (
-            <button
-              key={preset.key}
-              type="button"
-              onClick={() => handleApplyCamera(preset)}
-              className="flex flex-col items-center gap-1.5 overflow-hidden rounded-lg border-2 border-zinc-700 bg-zinc-900 p-2 hover:border-fuchsia-500"
-            >
-              <div className="flex h-24 w-full items-center justify-center rounded-lg bg-zinc-800 text-3xl text-zinc-400">
-                {preset.key === "current" ? "📷" : "🎥"}
-              </div>
-              <span className="text-sm font-medium text-zinc-200">{preset.label}</span>
-            </button>
-          ))}
-        </div>
-      </>
-    ) : activeTab === "camera-moves" ? (
-      <>
-        <p className="mb-3 text-xs text-zinc-500">
-          Áp dụng cho camera đang chọn (hoặc camera mới đặt gần nhất nếu chưa chọn)
-        </p>
-        <div className="grid grid-cols-2 gap-3">
-          {CAMERA_MOVE_PRESETS.map((preset) => (
-            <button
-              key={preset.key}
-              type="button"
-              onClick={() => handleApplyCameraMove(preset)}
-              className="flex flex-col items-center gap-1.5 overflow-hidden rounded-lg border-2 border-zinc-700 bg-zinc-900 p-2 hover:border-fuchsia-500"
-            >
-              <div className="flex h-24 w-full items-center justify-center rounded-lg bg-zinc-800 text-3xl text-zinc-400">
-                🎬
-              </div>
-              <span className="text-sm font-medium text-zinc-200">{preset.label}</span>
-            </button>
-          ))}
-        </div>
-      </>
-    ) : activeTab === "motions" ? (
-      motionsPanelBody
-    ) : (
-      <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-zinc-500">
-        <p className="text-sm">Sắp ra mắt</p>
-        <p className="text-xs">Mục &quot;{LEFT_TABS.find((t) => t.key === activeTab)?.label}&quot; đang được xây dựng.</p>
-      </div>
-    );
 
   // SỬA (lỗi thật phát hiện qua console user chụp: "WARNING: Too many active WebGL contexts. Oldest
   // context will be lost." + "THREE.WebGLRenderer: Context Lost." ngay trước lúc màn hình đen — ĐÂY MỚI
@@ -1215,20 +1462,71 @@ export default function ThreeDBuilderClient() {
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Background</h3>
         {backgroundUrl ? (
           <div className="space-y-2">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={backgroundUrl} alt="" className="h-28 w-full rounded-lg border border-zinc-800 object-cover" />
-            <label className="block cursor-pointer rounded-lg border border-zinc-700 px-3 py-1.5 text-center text-xs text-zinc-300 hover:border-fuchsia-500">
-              Đổi ảnh
-              <input
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) handleBackgroundFile(file);
-                }}
-              />
-            </label>
+            {/* SỬA (phản hồi thật user: "khi đã chọn ảnh bối cảnh rồi và ảnh đã hiển thị bên phải màn hình
+                thì nhân vật hay đồ vật xuất hiện trong lưới 3D đều hiển thị vị trí trong ảnh 2D" — vẽ lại
+                chấm vị trí NGAY trên ảnh thumbnail này, không phụ thuộc đã bấm "Dựng 3D" hay chưa (chỉ cần
+                CÓ ảnh bối cảnh). `characters` dùng chung cho cả nhân vật người LẪN đồ vật Props (xem
+                PROP_PRESETS/rawScale) nên .map() này tự bao phủ "nhân vật hay đồ vật" như user yêu cầu,
+                không cần tách riêng 2 loại. object-cover (cũ) CẮT ảnh theo khung h-28 cố định — %x/%y sẽ
+                lệch khỏi đúng vị trí thật trên phần bị cắt mất, nên đổi sang để <img> tự co theo ĐÚNG tỉ
+                lệ thật (chỉ giới hạn max-h-28 trần trên, không ép w-full) để % luôn khớp đúng. */}
+            <div className="relative">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={backgroundUrl} alt="" className="max-h-28 max-w-full rounded-lg border border-zinc-800 object-contain" />
+              {characters.map((c) => (
+                <div
+                  key={c.url}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
+                  style={{ left: `${c.x * 100}%`, top: `${c.y * 100}%` }}
+                  title={c.name}
+                >
+                  <div className="rounded-full border-2 border-white" style={{ width: 10, height: 10, backgroundColor: c.color }} />
+                </div>
+              ))}
+            </div>
+            {/* SỬA (phản hồi thật user: "làm thêm nút 1 chọn vị trí 2 dựng 3d 3 đổi ảnh") — 3 nút tách
+                riêng đúng thứ tự user mô tả. "Dựng 3D" là nút DUY NHẤT còn gọi AI dựng khối (SAM ground
+                mask) — chọn/đổi ảnh giờ chỉ tải ảnh lên, không tự động tốn phí AI nữa. */}
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSceneViewerOpen(true)}
+                className="flex-1 rounded-lg border border-zinc-700 px-2 py-1.5 text-center text-[11px] text-zinc-300 hover:border-fuchsia-500"
+              >
+                Chọn vị trí
+              </button>
+              {/* SỬA (phản hồi thật user: "khi mình muốn bỏ chọn SAM hiển thị trong lưới 3D ta nhấn vào
+                  nút đã dựng 3D" — bỏ hẳn `disabled` cũ (từng khoá chết nút này sau khi dựng xong) — giờ
+                  bấm được MỌI lúc: đang hiện thì tắt, đang ẩn (đã dựng từ trước) thì bật lại tức thì, chưa
+                  dựng thì gọi AI — xem đủ 3 nhánh trong handleBuildBlockoutClick. */}
+              <button
+                type="button"
+                onClick={handleBuildBlockoutClick}
+                disabled={buildingBlockout}
+                className="flex-1 rounded-lg border border-zinc-700 px-2 py-1.5 text-center text-[11px] text-zinc-300 hover:border-fuchsia-500 disabled:cursor-default disabled:opacity-70"
+              >
+                {buildingBlockout
+                  ? "Đang dựng..."
+                  : depthImageUrl || groundMaskUrl
+                    ? "✅ Đã dựng 3D"
+                    : blockoutCacheRef.current
+                      ? "Bật lại SAM"
+                      : "Dựng 3D"}
+              </button>
+              <label className="flex-1 cursor-pointer rounded-lg border border-zinc-700 px-2 py-1.5 text-center text-[11px] text-zinc-300 hover:border-fuchsia-500">
+                Đổi ảnh
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) handleBackgroundFile(file);
+                  }}
+                />
+              </label>
+            </div>
+            {bgError && <p className="text-xs text-red-400">{bgError}</p>}
           </div>
         ) : (
           <label className="block cursor-pointer rounded-lg border border-dashed border-zinc-700 px-3 py-2 text-center text-xs text-zinc-400 hover:border-fuchsia-500 hover:text-zinc-200">
@@ -1288,6 +1586,268 @@ export default function ThreeDBuilderClient() {
   // Tab "Pose" giữ layout 2 tab đúng ảnh mẫu nhưng để placeholder (thư viện tư thế chưa có, mục "Motions"
   // bên trái vẫn "sắp ra mắt" — cũng đã xác nhận qua AskUserQuestion). "Material" chỉ còn tiêu đề + "Sắp ra
   // mắt" vì nhân vật hiện dùng nguyên vật liệu/texture gốc từ file .glb, chưa có hệ thống đổi vật liệu.
+  // SỬA (phản hồi thật user: "tiếp tục làm tiếp thư viện dáng") — tách riêng thành 1 biến TÍNH TRƯỚC thay
+  // vì viết ternary lồng ternary thẳng trong JSX của characterPanelBody — lúc viết lồng trực tiếp,
+  // Turbopack/SWC báo lỗi parse "Unexpected token" ở tận cuối file (hàng nghìn dòng sau), dù đếm tay ngoặc/
+  // dấu ngoặc nhọn đều cân bằng và tsc --noEmit không báo gì — nghi là edge case của parser với ternary lồng
+  // sâu kết hợp JSX nhiều dòng, tách biến riêng cho code dễ đọc hơn mà né được luôn.
+  // SỬA (phản hồi thật user: "khi mình tạo dáng xong lưu thì đã có tên dáng và nhân vật rồi" — không cần
+  // đặt/chọn nhân vật trước mới dùng được thư viện dáng — bấm 1 dáng lúc CHƯA chọn nhân vật nào sẽ TỰ THÊM
+  // đúng model đã tạo ra dáng đó (model_url lưu kèm lúc "Lưu dáng", so khớp với allCharacterPresets) rồi áp
+  // dáng lên luôn, dùng applyPoseDataWhenReady vì model .glb của nhân vật vừa thêm tải bất đồng bộ).
+  function spawnCharacterAndApplyPose(modelUrl: string | null | undefined, bones: Record<string, [number, number, number, number]>) {
+    const preset = allCharacterPresets.find((p) => p.modelUrl === modelUrl) ?? allCharacterPresets[0];
+    const newUrl = addCharacter(preset);
+    handleCharacterSelect(newUrl);
+    stageRef.current?.applyPoseDataWhenReady(newUrl, bones);
+  }
+
+  const poseLibraryDatabaseBody =
+    libraryPoses.length === 0 ? (
+      <div className="flex h-40 flex-col items-center justify-center gap-1 text-center text-zinc-500">
+        <p className="text-sm">Chưa có dáng nào</p>
+        <p className="text-xs">Admin lưu dáng vào database (trang &quot;/admin/poses&quot;) sẽ hiện ở đây.</p>
+      </div>
+    ) : (
+      <div className="grid grid-cols-2 gap-2">
+        {libraryPoses.map((pose) => (
+          <button
+            key={pose.id}
+            type="button"
+            onClick={() => {
+              if (selectedChar) {
+                stageRef.current?.applyPoseData(selectedChar.url, pose.pose_data);
+              } else {
+                spawnCharacterAndApplyPose(pose.model_url, pose.pose_data);
+              }
+            }}
+            className="truncate rounded-lg border-2 border-zinc-700 bg-zinc-900 px-2 py-2.5 text-xs font-medium text-zinc-200 hover:border-fuchsia-500"
+            title={pose.name}
+          >
+            {pose.name}
+          </button>
+        ))}
+      </div>
+    );
+
+  // SỬA (phản hồi thật user: "1 là vào nơi chứa trong máy") — đọc 1 file .json khách tự chọn (đúng file đã
+  // tải xuống qua nút "Lưu dáng" trong khung 3D, format {name, bones}) rồi áp THẲNG lên nhân vật đang chọn
+  // — không lưu lại vào đâu cả, chỉ áp dụng 1 lần (khách muốn dùng lại nhiều lần thì chọn lại đúng file đó
+  // lần sau).
+  const poseLibraryLocalBody = (
+    <div className="flex h-40 flex-col items-center justify-center gap-2 text-center text-zinc-500">
+      <p className="text-xs">Chọn file .json đã tải xuống từ nút &quot;Lưu dáng&quot; trong khung 3D — áp lên nhân vật đang chọn, hoặc tự thêm nhân vật mới nếu chưa chọn ai.</p>
+      <button
+        type="button"
+        onClick={() => localPoseFileInputRef.current?.click()}
+        className="rounded-lg border-2 border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-fuchsia-500"
+      >
+        Chọn file trên máy...
+      </button>
+      {localPoseError && <p className="text-xs text-red-400">{localPoseError}</p>}
+      <input
+        ref={localPoseFileInputRef}
+        type="file"
+        accept="application/json"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (!file) return;
+          setLocalPoseError(null);
+          try {
+            const parsed = JSON.parse(await file.text());
+            // SỬA (phản hồi thật user: "phải lưu 2 nhân vật không đúng định dạng" — nút "Lưu" dáng NHÓM
+            // (chọn nhiều) tải xuống file .json dạng {name, members: [{characterName, bones}, ...]}, KHÁC
+            // với file dáng 1 người {name, bones} — chỗ này trước chỉ hiểu đúng 1 dạng nên luôn báo sai định
+            // dạng khi khách chọn lại đúng file nhóm vừa tải) — giờ nhận thêm dạng members: tìm member có
+            // characterName KHỚP TÊN nhân vật đang chọn để áp đúng người đó; nếu file chỉ có 1 người thì áp
+            // luôn không cần khớp tên; nhiều người mà không ai khớp tên thì báo rõ để khách chọn đúng nhân
+            // vật rồi thử lại, thay vì áp nhầm người.
+            if (parsed?.bones && typeof parsed.bones === "object") {
+              // SỬA (phản hồi thật user: "tạo dáng xong lưu thì đã có tên dáng và nhân vật rồi" — file dáng
+              // 1 người giờ có kèm modelUrl, nên lúc CHƯA chọn nhân vật nào vẫn tự thêm đúng model rồi áp
+              // dáng lên được, không bắt buộc phải chọn nhân vật trước nữa.
+              if (selectedChar) {
+                stageRef.current?.applyPoseData(selectedChar.url, parsed.bones);
+              } else {
+                spawnCharacterAndApplyPose(parsed.modelUrl, parsed.bones);
+              }
+              return;
+            }
+            if (Array.isArray(parsed?.members)) {
+              const members = parsed.members as {
+                characterName?: string;
+                modelUrl?: string;
+                bones?: Record<string, [number, number, number, number]>;
+              }[];
+              // SỬA (phản hồi thật user: "khi có 2 nhân vật không tải lên 3D được" — file dáng NHÓM giờ
+              // cũng có modelUrl từng người (xem LocationPositionStage3D.tsx, nút "Lưu" dáng nhóm) — lúc
+              // CHƯA chọn nhân vật nào, tự thêm LẦN LƯỢT từng người trong nhóm rồi áp đúng dáng của người đó,
+              // giống hệt dáng 1 người, không còn bắt buộc phải có sẵn nhân vật trùng tên nữa.
+              if (!selectedChar) {
+                for (const m of members) {
+                  if (m.bones) spawnCharacterAndApplyPose(m.modelUrl, m.bones);
+                }
+                return;
+              }
+              const matched =
+                members.find((m) => m.characterName === selectedChar.name) ??
+                (members.length === 1 ? members[0] : null);
+              if (!matched?.bones) {
+                const names = members.map((m) => m.characterName).filter(Boolean).join(", ");
+                setLocalPoseError(
+                  `File này là dáng NHÓM gồm: ${names || "nhiều người"}. Đổi tên nhân vật "${selectedChar.name}" đang chọn trùng với 1 trong các tên trên rồi chọn lại file.`
+                );
+                return;
+              }
+              stageRef.current?.applyPoseData(selectedChar.url, matched.bones);
+              return;
+            }
+            setLocalPoseError("File không đúng định dạng dáng đã tải xuống từ công cụ này.");
+          } catch {
+            setLocalPoseError("Không đọc được file — kiểm tra lại đúng file .json.");
+          }
+        }}
+      />
+    </div>
+  );
+
+  // SỬA (phản hồi thật user: gửi ảnh "Chọn 1 nhân vật trong khung 3D để áp dáng" + "làm chức năng này" +
+  // "chọn file trên máy và database" — tab "Thư viện dáng" (sidebar trái, luôn hiện) trước đây BẮT BUỘC
+  // phải ra ngoài khung 3D bấm chọn đúng nhân vật trước mới dùng được, trong khi chính tab này không còn
+  // phụ thuộc chuyện có đang xem nhân vật nào — bất tiện vì phải nhảy qua lại 2 nơi) — thêm hẳn 1 DANH SÁCH
+  // TÊN nhân vật ngay trong tab này (tái dùng `characters` + `handleCharacterSelect` đã có sẵn, CÙNG hàm mà
+  // bấm thẳng vào nhân vật trong khung 3D gọi — chọn ở đây tương đương chọn trong khung 3D, gizmo cũng bật
+  // theo), để chọn đích áp dáng ngay tại chỗ cho CẢ "Database" lẫn "Trên máy" mà không cần rời khỏi tab.
+  const poseLibraryTargetPicker = (
+    <div className="mb-3">
+      <p className="mb-1.5 text-[11px] text-zinc-500">Áp dáng cho:</p>
+      {characters.length === 0 ? (
+        // SỬA (phản hồi thật user: "không cần nhân vật trong 3D vì thư viện dáng là nơi chứa các dáng đã
+        // tạo ra, khi nào nhấn vào sẽ tải dáng đã tạo trong thư viện ra lưới 3D" — bấm 1 dáng giờ TỰ THÊM
+        // nhân vật đúng model rồi áp lên luôn, không bắt buộc có sẵn nhân vật nào — câu nhắc cũ ("sang tab
+        // Characters để thêm trước") không còn đúng nữa, đổi thành mô tả hành vi mới).
+        <p className="text-xs text-zinc-500">Chưa đặt nhân vật nào — bấm 1 dáng bên dưới sẽ tự thêm đúng nhân vật rồi áp dáng lên.</p>
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          {characters.map((c) => (
+            <button
+              key={c.url}
+              type="button"
+              onClick={() => handleCharacterSelect(c.url)}
+              className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                selectedChar?.url === c.url
+                  ? "bg-fuchsia-500 text-white"
+                  : "border border-zinc-600 text-zinc-300 hover:border-fuchsia-500"
+              }`}
+            >
+              {selectedChar?.url === c.url ? "✓ " : ""}
+              {c.name}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  const poseLibraryTabBody = (
+    <div>
+      {poseLibraryTargetPicker}
+      <div className="mb-3 flex gap-1.5 text-xs">
+        <button
+          type="button"
+          onClick={() => setPoseSourceTab("database")}
+          className={`flex-1 rounded-lg border-2 px-2 py-1.5 font-medium ${
+            poseSourceTab === "database" ? "border-fuchsia-500 bg-fuchsia-500/10 text-zinc-100" : "border-zinc-700 text-zinc-500 hover:text-zinc-300"
+          }`}
+        >
+          Database
+        </button>
+        <button
+          type="button"
+          onClick={() => setPoseSourceTab("local")}
+          className={`flex-1 rounded-lg border-2 px-2 py-1.5 font-medium ${
+            poseSourceTab === "local" ? "border-fuchsia-500 bg-fuchsia-500/10 text-zinc-100" : "border-zinc-700 text-zinc-500 hover:text-zinc-300"
+          }`}
+        >
+          Trên máy
+        </button>
+      </div>
+      {poseSourceTab === "database" ? poseLibraryDatabaseBody : poseLibraryLocalBody}
+    </div>
+  );
+
+  // Nội dung panel trái (Characters/Props/...) — tách riêng để dùng chung cho cả cột cố định desktop LẪN
+  // ngăn kéo toàn màn hình trên di động, không viết 2 lần.
+  // SỬA (phản hồi thật user: gửi ảnh khoanh đỏ sidebar trái, "cho nút thư viện dáng nằm ngay dưới nút
+  // Character, nút này luôn hiện không cần chọn nhân vật xuất hiện trong lưới 3D mới hiện lên") — trước
+  // đây "Thư viện dáng" chỉ là 1 SUB-TAB nằm bên trong panel CỦA RIÊNG 1 nhân vật đang chọn (characterPanelBody,
+  // chỉ render khi selectedChar có giá trị) — giờ thêm hẳn 1 MỤC RIÊNG trong sidebar trái (LEFT_TABS, ngay
+  // dưới "Characters"), LUÔN hiện bất kể có đang chọn nhân vật nào trong khung 3D hay không — tái dùng
+  // ĐÚNG `poseLibraryTabBody` đã có sẵn (đã tự xử lý graceful khi !selectedChar, chỉ nhắc chọn nhân vật
+  // trước khi áp dáng chứ không ẩn hẳn panel). Khai báo `leftPanelBody` phải dời XUỐNG đây (sau
+  // poseLibraryTabBody) vì giờ nó cần tham chiếu biến đó — JS thực thi các const theo thứ tự trên xuống,
+  // đặt trước sẽ gặp lỗi "used before declaration".
+  const leftPanelBody =
+    activeTab === "characters" ? (
+      renderAddItemsPanel("Characters", "Add Characters", allCharacterPresets)
+    ) : activeTab === "pose-library" ? (
+      poseLibraryTabBody
+    ) : activeTab === "props" ? (
+      renderAddItemsPanel("Props", "Add Props", PROP_PRESETS)
+    ) : activeTab === "cameras" ? (
+      <>
+        <p className="mb-3 text-xs text-zinc-500">All</p>
+        <div className="grid grid-cols-2 gap-3">
+          {CAMERA_PRESETS.map((preset) => (
+            <button
+              key={preset.key}
+              type="button"
+              onClick={() => handleApplyCamera(preset)}
+              className="flex flex-col items-center gap-1.5 overflow-hidden rounded-lg border-2 border-zinc-700 bg-zinc-900 p-2 hover:border-fuchsia-500"
+            >
+              <div className="flex h-24 w-full items-center justify-center rounded-lg bg-zinc-800 text-3xl text-zinc-400">
+                {preset.key === "current" ? "📷" : "🎥"}
+              </div>
+              <span className="text-sm font-medium text-zinc-200">{preset.label}</span>
+            </button>
+          ))}
+        </div>
+      </>
+    ) : activeTab === "camera-moves" ? (
+      <>
+        <p className="mb-3 text-xs text-zinc-500">
+          Áp dụng cho camera đang chọn (hoặc camera mới đặt gần nhất nếu chưa chọn)
+        </p>
+        <div className="grid grid-cols-2 gap-3">
+          {CAMERA_MOVE_PRESETS.map((preset) => (
+            <button
+              key={preset.key}
+              type="button"
+              onClick={() => handleApplyCameraMove(preset)}
+              className="flex flex-col items-center gap-1.5 overflow-hidden rounded-lg border-2 border-zinc-700 bg-zinc-900 p-2 hover:border-fuchsia-500"
+            >
+              <div className="flex h-24 w-full items-center justify-center rounded-lg bg-zinc-800 text-3xl text-zinc-400">
+                🎬
+              </div>
+              <span className="text-sm font-medium text-zinc-200">{preset.label}</span>
+            </button>
+          ))}
+        </div>
+      </>
+    ) : activeTab === "motions" ? (
+      motionsPanelBody
+    ) : (
+      <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-zinc-500">
+        <p className="text-sm">Sắp ra mắt</p>
+        <p className="text-xs">Mục &quot;{LEFT_TABS.find((t) => t.key === activeTab)?.label}&quot; đang được xây dựng.</p>
+      </div>
+    );
+
+  const groupMates = selectedChar?.groupId
+    ? characters.filter((c) => c.groupId === selectedChar.groupId && c.url !== selectedChar.url)
+    : [];
   const characterPanelBody = selectedChar ? (
     <>
       {/* Không có nút "quay lại" riêng ở đây — nút "✕ Bỏ chọn" đã có sẵn trên khung 3D (overlay góc trên-
@@ -1321,34 +1881,59 @@ export default function ThreeDBuilderClient() {
         )}
       </div>
 
-      <div className="mb-4 flex gap-4 border-b border-zinc-800 text-xs">
-        <button
-          type="button"
-          onClick={() => setCharPanelTab("properties")}
-          className={`-mb-px border-b-2 px-0.5 pb-2 font-medium ${
-            charPanelTab === "properties" ? "border-fuchsia-500 text-zinc-100" : "border-transparent text-zinc-500 hover:text-zinc-300"
-          }`}
-        >
-          Properties
-        </button>
-        <button
-          type="button"
-          onClick={() => setCharPanelTab("pose")}
-          className={`-mb-px border-b-2 px-0.5 pb-2 font-medium ${
-            charPanelTab === "pose" ? "border-fuchsia-500 text-zinc-100" : "border-transparent text-zinc-500 hover:text-zinc-300"
-          }`}
-        >
-          Pose
-        </button>
+      {/* SỬA (phản hồi thật user: "làm thêm nút gộp nhân vật ngay tại dưới nút tên nhân vật... khi ta
+          muốn gộp 2 nhân vật lại với nhau" — xác nhận qua AskUserQuestion: "gộp" = di chuyển/xoay CÙNG
+          NHAU như 1 khối cứng (giống group trong Blender/Figma), tách được lại sau — xem groupId trên
+          PositionedCharacter + propagation trong objectChange (di chuyển)/applyRingDrag (xoay trục Y) ở
+          LocationPositionStage3D.tsx. Đặt NGAY DƯỚI tên nhân vật như user yêu cầu, trước mọi phần khác. */}
+      {groupMates.length > 0 && (
+        <div className="mb-3 flex items-start justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-2">
+          <p className="text-xs text-zinc-300">
+            Đang gộp với: <span className="font-medium text-zinc-100">{groupMates.map((c) => c.name).join(", ")}</span>
+          </p>
+          <button type="button" onClick={leaveGroup} className="shrink-0 text-xs text-zinc-500 hover:text-red-400">
+            Tách nhóm
+          </button>
+        </div>
+      )}
+      <div className="mb-4">
+        <p className="mb-1.5 text-[11px] text-zinc-500">
+          Gộp nhân vật — chọn thêm người để di chuyển/xoay cùng nhau như 1 khối.
+        </p>
+        {characters.filter((c) => c.url !== selectedChar.url).length === 0 ? (
+          <p className="text-xs text-zinc-600">Cần thêm ít nhất 1 nhân vật khác trong cảnh.</p>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {characters
+              .filter((c) => c.url !== selectedChar.url)
+              .map((c) => {
+                const inSameGroup = !!selectedChar.groupId && c.groupId === selectedChar.groupId;
+                return (
+                  <button
+                    key={c.url}
+                    type="button"
+                    onClick={() => toggleGroupMember(c.url)}
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                      inSameGroup ? "bg-fuchsia-500 text-white" : "border border-zinc-600 text-zinc-300 hover:border-fuchsia-500"
+                    }`}
+                  >
+                    {inSameGroup ? "✓ " : ""}
+                    {c.name}
+                  </button>
+                );
+              })}
+          </div>
+        )}
       </div>
 
-      {charPanelTab === "pose" ? (
-        <div className="flex h-40 flex-col items-center justify-center gap-1 text-center text-zinc-500">
-          <p className="text-sm">Sắp ra mắt</p>
-          <p className="text-xs">Thư viện tư thế đang được xây dựng.</p>
-        </div>
-      ) : (
-        <>
+      {/* SỬA (phản hồi thật user: "bỏ thư viện dáng bên phải màn hình đi và làm chức năng thư viện dáng
+          bên trái màn hình" — "Thư viện dáng" từng là 1 sub-tab TRÙNG LẶP ở đây (panel riêng của 1 nhân
+          vật đang chọn, bên phải) VỚI mục "Thư viện dáng" mới thêm hẳn vào sidebar TRÁI (LEFT_TABS, luôn
+          hiện, không cần chọn nhân vật) — bỏ hẳn tab-switcher Properties/Thư viện dáng ở đây, panel bên
+          phải giờ CHỈ còn đúng 1 nội dung (Properties), tính năng thư viện dáng chỉ còn sống đúng 1 chỗ
+          DUY NHẤT ở sidebar trái, dùng chung `poseLibraryTabBody` cho cả 2 lúc trước — giờ chỉ còn dùng ở
+          `leftPanelBody`. */}
+      <>
           <label className="mb-4 flex items-center justify-between text-xs text-zinc-300">
             Show label
             <input
@@ -1488,26 +2073,29 @@ export default function ThreeDBuilderClient() {
             </div>
           </div>
 
-          {/* SỬA (phản hồi thật user, gửi ảnh mẫu panel đồ vật: "Place on object"/"Place on ground"/
-              "Delete prop" — chỉ hiện cho ĐỒ VẬT (rawScale=true, xem PROP_PRESETS), không hiện cho nhân
-              vật người — đặt-lên-vật-khác/đặt-xuống-sàn hợp lý cho đồ vật (ghế lên bàn, đèn lên tủ...) hơn
-              hẳn cho người, và "Delete prop" theo đúng tên chỉ nói về đồ vật. */}
-          {selectedChar.rawScale && (
-            <div className="mt-4 space-y-2 border-t border-zinc-800 pt-3">
-              <button
-                type="button"
-                onClick={() => handlePlaceOnObject(selectedChar.url)}
-                className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500"
-              >
-                Place on object
-              </button>
-              <button
-                type="button"
-                onClick={() => handlePlaceOnGround(selectedChar.url)}
-                className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500"
-              >
-                Place on ground
-              </button>
+          {/* SỬA (phản hồi thật user: "chức năng place on object và place on ground của nhân vật chưa có"
+              — trước đây 2 nút này CHỈ hiện cho ĐỒ VẬT (rawScale=true), nhưng logic bên dưới
+              (placeOnObjectAt/handleCharacterElevate) vốn đã tổng quát cho MỌI loại (dùng chung
+              isCharacterMannequin+characterUrl, xem pickMannequinAt) — đặt nhân vật người lên ghế/bàn hay
+              đặt lại xuống sàn cũng hợp lý không kém đồ vật, không có lý do gì giới hạn riêng rawScale.
+              Bỏ nút "Delete prop" ra khỏi khối chung này (đổi tên còn đúng nghĩa → riêng cho đồ vật —
+              nhân vật người đã có nút Xoá (×) riêng ở danh sách "Đã đặt trong cảnh"). */}
+          <div className="mt-4 space-y-2 border-t border-zinc-800 pt-3">
+            <button
+              type="button"
+              onClick={() => handlePlaceOnObject(selectedChar.url)}
+              className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500"
+            >
+              Place on object
+            </button>
+            <button
+              type="button"
+              onClick={() => handlePlaceOnGround(selectedChar.url)}
+              className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500"
+            >
+              Place on ground
+            </button>
+            {selectedChar.rawScale && (
               <button
                 type="button"
                 onClick={() => removeCharacter(selectedChar.url)}
@@ -1515,10 +2103,9 @@ export default function ThreeDBuilderClient() {
               >
                 Delete prop
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </>
-      )}
     </>
   ) : null;
 
@@ -1531,19 +2118,54 @@ export default function ThreeDBuilderClient() {
   // "Select target" = chọn qua dropdown liệt kê TOÀN BỘ nhân vật đang có trong cảnh (characters, state đã
   // có sẵn ở component này); "Select from viewport" = bấm nút rồi bấm thẳng vào nhân vật trong khung 3D —
   // 2 cách khác nhau để làm CÙNG 1 việc (gán đích), không phải 2 chức năng riêng.
-  const pathPanelBody = pathSelected ? (
+  const pathPanelBody = selectedPathId ? (
     <>
       <div className="mb-4 flex items-center justify-between gap-2">
-        <span className="text-sm font-semibold text-zinc-100">Path 1</span>
+        <span className="text-sm font-semibold text-zinc-100">{pathList.find((p) => p.id === selectedPathId)?.name ?? "Path"}</span>
         <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-400">Path</span>
       </div>
+
+      {/* SỬA (nhiều path) — list TOÀN BỘ path hiện có, chọn/xoá từng path từ xa (không cần bấm trực tiếp
+          trong khung 3D) — cùng kiểu list "Đã đặt trong cảnh" đã có cho Characters/Cameras, nhưng list
+          path này click-to-select/delete được thật (xem selectPathById/deletePathById). */}
+      {pathList.length > 1 && (
+        <section className="mb-4">
+          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Paths đã vẽ ({pathList.length})</h3>
+          <ul className="space-y-1.5">
+            {pathList.map((p) => (
+              <li
+                key={p.id}
+                className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs ${
+                  p.id === selectedPathId ? "border-fuchsia-500 bg-fuchsia-500/10 text-zinc-100" : "border-zinc-800 bg-zinc-900/60 text-zinc-300"
+                }`}
+              >
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                  onClick={() => stageRef.current?.selectPathById(p.id)}
+                >
+                  <span className="truncate">{p.name}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stageRef.current?.deletePathById(p.id)}
+                  className="shrink-0 text-zinc-500 hover:text-red-400"
+                  title="Xoá path"
+                >
+                  ✕
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <section className="mb-5">
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Apply to</h3>
         <p className="mb-1 text-[11px] text-zinc-500">Select target</p>
         <select
           value={pathTargetUrl ?? ""}
-          onChange={(e) => stageRef.current?.setPathTarget(e.target.value || null)}
+          onChange={(e) => selectedPathId && stageRef.current?.setPathTarget(selectedPathId, e.target.value || null)}
           className="mb-2 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 focus:border-fuchsia-500 focus:outline-none"
         >
           <option value="">Select object</option>
@@ -1572,7 +2194,7 @@ export default function ThreeDBuilderClient() {
         </select>
         <button
           type="button"
-          onClick={() => stageRef.current?.enterPathTargetPickMode()}
+          onClick={() => selectedPathId && stageRef.current?.enterPathTargetPickMode(selectedPathId)}
           className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500"
         >
           Select from viewport
@@ -1781,56 +2403,108 @@ export default function ThreeDBuilderClient() {
           />
         </h3>
         {lookAtEnabled && (
-          <div className="grid grid-cols-3 gap-1.5">
-            <TransformNumberField
-              axis="X"
-              value={selectedCameraTransform?.lookAtX ?? 0}
-              onCommit={(v) => setCameraLookAtAxis("x", v)}
-              step={0.1}
-            />
-            <TransformNumberField
-              axis="Y"
-              value={selectedCameraTransform?.lookAtY ?? 0}
-              onCommit={(v) => setCameraLookAtAxis("y", v)}
-              step={0.1}
-            />
-            <TransformNumberField
-              axis="Z"
-              value={selectedCameraTransform?.lookAtZ ?? 0}
-              onCommit={(v) => setCameraLookAtAxis("z", v)}
-              step={0.1}
-            />
-          </div>
+          <>
+            {/* SỬA (phản hồi thật user, gửi video mẫu topview.ai: panel "Look-at" có "Select target"/
+                "Select from viewport" — thay vì CHỈ gõ tay X/Y/Z) — cùng tinh thần "Apply to" của Path:
+                "" = Free point (gõ tay X/Y/Z tự do bên dưới như trước); chọn 1 nhân vật/camera = nhắm
+                NGAY vào vị trí hiện tại của vật đó (X/Y/Z bên dưới tự điền theo, vẫn sửa tay được tiếp
+                nếu muốn tinh chỉnh thêm — không khoá cứng field). */}
+            <p className="mb-1 text-[11px] text-zinc-500">Select target</p>
+            <select
+              value={selectedCameraTransform?.lookAtTargetUrl ?? ""}
+              onChange={(e) => setCameraLookAtTargetUrl(e.target.value || null)}
+              className="mb-2 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 focus:border-fuchsia-500 focus:outline-none"
+            >
+              <option value="">Free point</option>
+              {characters.length > 0 && (
+                <optgroup label="Nhân vật">
+                  {characters.map((c) => (
+                    <option key={c.url} value={c.url}>
+                      {c.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {cameraList.length > 0 && (
+                <optgroup label="Camera">
+                  {cameraList
+                    .filter((c) => c.id !== selectedCameraId)
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                </optgroup>
+              )}
+            </select>
+            <button
+              type="button"
+              onClick={() => selectedCameraId && stageRef.current?.enterCameraLookAtTargetPickMode(selectedCameraId)}
+              className="mb-2 w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500"
+            >
+              Select from viewport
+            </button>
+            <div className="grid grid-cols-3 gap-1.5">
+              <TransformNumberField
+                axis="X"
+                value={selectedCameraTransform?.lookAtX ?? 0}
+                onCommit={(v) => setCameraLookAtAxis("x", v)}
+                step={0.1}
+              />
+              <TransformNumberField
+                axis="Y"
+                value={selectedCameraTransform?.lookAtY ?? 0}
+                onCommit={(v) => setCameraLookAtAxis("y", v)}
+                step={0.1}
+              />
+              <TransformNumberField
+                axis="Z"
+                value={selectedCameraTransform?.lookAtZ ?? 0}
+                onCommit={(v) => setCameraLookAtAxis("z", v)}
+                step={0.1}
+              />
+            </div>
+          </>
         )}
       </section>
     </>
   ) : null;
 
   return (
-    <div className="flex h-screen flex-col bg-black text-zinc-100">
-      {/* Thanh trên cùng */}
-      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-zinc-800 px-4">
-        <Link href="/video-tu-y-tuong" className="text-zinc-400 hover:text-zinc-100" title="Quay lại">
-          ←
-        </Link>
-        <span className="text-sm font-semibold">3D Builder</span>
-        <span className="hidden text-xs text-zinc-500 sm:inline">· Untitled</span>
+    <div className="relative h-screen bg-black text-zinc-100">
+      {/* Thanh trên cùng — SỬA (phản hồi thật user, khoanh đỏ dải đen trên cùng: "có 1 khoảng đen trên mà
+          anh vẽ đó hãy bỏ đi và dành cho không gian 3d") — bỏ hẳn thanh nền đen chiếm 1 dòng riêng (h-12
+          trước đây đẩy khung 3D xuống thấp hơn); giờ header là 1 lớp NỔI (absolute, nền trong suốt) đè lên
+          góc trên khung 3D, khung 3D bên dưới kéo dài lên hết từ y=0. Giữ nguyên "pointer-events-none ở
+          lớp ngoài + pointer-events-auto ở từng nút" — đúng bug đã gặp trước đây với khối prompt (click
+          thật bị khối trong suốt nuốt mất) — mỗi cụm nút tự có nền pill riêng (bg-black/40 backdrop-blur)
+          để không bị chìm khi khung 3D sáng màu/có ảnh bối cảnh sáng. */}
+      <header className="pointer-events-none absolute inset-x-0 top-0 z-20 flex h-12 items-center gap-3 px-4">
+        <div className="pointer-events-auto flex items-center gap-3 rounded-full bg-black/40 px-3 py-1.5 backdrop-blur">
+          <Link href="/video-tu-y-tuong" className="text-zinc-300 hover:text-white" title="Quay lại">
+            ←
+          </Link>
+          <span className="text-sm font-semibold">3D Builder</span>
+          <span className="hidden text-xs text-zinc-400 sm:inline">· Untitled</span>
+        </div>
         <div className="flex-1" />
         <button
           type="button"
           onClick={handleExport}
           disabled={!backgroundUrl && characters.length === 0}
-          className="rounded-lg border-2 border-fuchsia-500 bg-fuchsia-500/20 px-4 py-1.5 text-sm font-semibold text-white hover:bg-fuchsia-500/30 disabled:cursor-not-allowed disabled:opacity-40"
+          className="pointer-events-auto rounded-lg border-2 border-fuchsia-500 bg-fuchsia-500/20 px-4 py-1.5 text-sm font-semibold text-white backdrop-blur hover:bg-fuchsia-500/30 disabled:cursor-not-allowed disabled:opacity-40"
         >
           {exporting ? "Đang xuất..." : "⬇ Export"}
         </button>
       </header>
 
-      <div className="flex min-h-0 flex-1">
+      <div className="flex h-full min-h-0">
         {/* Cột trái — icon rail + panel theo tab. ẨN HẲN dưới md (768px, xem ghi chú mobileDrawer phía
             trên) — trên di động dùng thanh tab ngang + ngăn kéo toàn màn hình ở cuối file thay thế. */}
         <div className="relative hidden shrink-0 border-r border-zinc-800 md:flex">
-          <nav className="flex w-20 flex-col items-center gap-1 border-r border-zinc-800 py-3">
+          {/* SỬA (header giờ nổi đè lên khung 3D, không còn chiếm dòng riêng) — chừa pt-14 ở đầu dải icon
+              lẫn panel bên dưới để nội dung không bị nút "← 3D Builder" của header đè lên. */}
+          <nav className="flex w-20 flex-col items-center gap-1 border-r border-zinc-800 pb-3 pt-14">
             {LEFT_TABS.map((tab) => (
               <button
                 key={tab.key}
@@ -1865,7 +2539,7 @@ export default function ThreeDBuilderClient() {
             {leftPanelCollapsed ? "›" : "‹"}
           </button>
 
-          <div className={`overflow-y-auto p-4 ${leftPanelCollapsed ? "hidden w-0 p-0" : "w-72"}`}>{leftPanelBody}</div>
+          <div className={`overflow-y-auto px-4 pb-4 pt-14 ${leftPanelCollapsed ? "hidden w-0 p-0" : "w-72"}`}>{leftPanelBody}</div>
         </div>
 
         {/* Khung 3D ở giữa — SỬA (phản hồi thật user: "chưa cho nhân vật vào 3D được" — trước đây khung
@@ -1884,6 +2558,7 @@ export default function ThreeDBuilderClient() {
             horizonY={horizonY}
             characterHeightUnits={1.0}
             onCharacterMove={handleCharacterMove}
+            onCharacterWorldXZ={handleCharacterWorldXZ}
             onCharacterRotate={handleCharacterRotate}
             onCharacterRotateX={handleCharacterRotateX}
             onCharacterRotateZ={handleCharacterRotateZ}
@@ -1909,9 +2584,12 @@ export default function ThreeDBuilderClient() {
             motionPanelMirrorAvailable={mirrorAvailable}
             onMotionPanelChange={applyMotion}
             onMotionPanelStop={handleMotionPanelStop}
-            onPathSelect={setPathSelected}
+            onPathSelect={setSelectedPathId}
             onPathTargetChange={setPathTargetUrl}
             onPathTransformChange={setPathTransform}
+            onPathListChange={setPathList}
+            onCustomPoseListChange={setCustomPoseNames}
+            onPoseEditChange={handlePoseEditChange}
           />
           {/* SỬA (phản hồi thật user, gửi ảnh chụp: "bỏ dòng này đi" — bỏ hẳn nút nổi "Bấm để chọn ảnh
               bối cảnh" giữa khung 3D — panel BÊN PHẢI (mục "Background", xem rightPanelBody) đã có sẵn
@@ -1927,84 +2605,504 @@ export default function ThreeDBuilderClient() {
             </div>
           )}
 
-          {/* Thanh prompt AI dàn cảnh — SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: "cho ô viết
-              prompt lên trên khung 3D đi và cho ngắn thôi") — trước đây là 1 <footer> riêng, full-width,
-              nằm NGOÀI/dưới khung 3D — giờ chuyển vào NỔI absolute ngay bên trong khung 3D (giống đúng
-              bố cục ảnh mẫu: thanh prompt nổi gần đáy khung nhìn, không chiếm hẳn 1 dải full-width), bề
-              rộng giới hạn (max-w-xl) + canh giữa, thay vì kéo dài hết chiều ngang như cũ. ẨN trên di
-              động (hidden md:flex, giữ nguyên quyết định cũ — ngăn kéo "left"/"right" lo phần đó). */}
-          {scenePromptError && (
-            <p className="absolute bottom-16 left-1/2 hidden w-full max-w-xl -translate-x-1/2 px-4 text-center text-xs text-red-400 md:block">
-              {scenePromptError}
-            </p>
-          )}
-          <div className="absolute bottom-4 left-1/2 hidden w-full max-w-xl -translate-x-1/2 items-center gap-2 px-4 md:flex">
-            <label
-              className={`flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg border bg-zinc-950/90 ${
-                scenePromptImageFile ? "border-fuchsia-500 text-fuchsia-400" : "border-zinc-700 text-zinc-400 hover:border-fuchsia-500 hover:text-fuchsia-400"
+          {/* SỬA (phản hồi thật user, gửi ảnh mẫu "Video từ ý tưởng": "khi mở tab 3D Builder thì có các
+              nút này để chuyển tab và viết prompt" — thanh prompt mirror bố cục bên đó (toolbar + ô
+              prompt + khối toggle hình-ảnh/video/3D Builder + nút Tạo). SỬA tiếp (phản hồi thật user:
+              "vẫn còn khối đen ngoài", xác nhận qua AskUserQuestion đây là dải đen tràn HẾT CHIỀU RỘNG
+              MÀN HÌNH vì bản trước đặt khối này làm 1 row RIÊNG, sibling SAU cả cột trái/phải) — giờ ghim
+              absolute NGAY TRONG cột giữa này (như "Bấm để chọn ảnh bối cảnh" cũ từng làm), width tự giới
+              hạn đúng bằng khung 3D, không còn lan ra ngoài dải icon trái/panel phải nữa. "hình ảnh"/
+              "video" điều hướng ngược sang /video-tu-y-tuong?tab=...; "3D Builder" là tab đang mở nên để
+              tĩnh. Logic prompt dùng lại nguyên scenePromptText/handleScenePromptSubmit. ẨN trên di động
+              (hidden md:flex). */}
+          {/* SỬA (phản hồi thật user, khoanh đỏ góc dưới-trái khung 3D: "2 chức năng này bị mất" — mất
+              đúng 2 nút "Vẽ path"/"Phóng to toàn màn hình" sẵn có của LocationPositionStage3D, vốn đặt
+              `absolute bottom-1.5 left-1.5` trong CÙNG 1 khung 3D (cùng vị trí tương đối với khối prompt
+              mới thêm) — px-3 đều 2 bên quá hẹp, khi panel trái/phải đang thu gọn (cột giữa rộng ra hết
+              cỡ) khối prompt (w-full, max-w-4xl chỉ LÀ GIỚI HẠN TRẦN, không tự nới hẹp lại) tràn gần sát
+              mép trái cột, đè đúng lên góc có 2 nút đó. Đổi "px-3" thành "pl-16 pr-3" — chừa hẳn khoảng
+              trống bên trái đủ rộng (~64px, hơn cụm icon ~46px 1 khoảng an toàn) cho 2 cụm nút move/rotate
+              (bottom-[90px]) và path/fullscreen (bottom-1.5) của khung 3D, không còn bị khối prompt che.
+              SỬA tiếp (phản hồi thật user, gửi video quay màn hình: bấm thật bằng chuột vào nút "Xoay"/
+              "Vẽ path"/"Phóng to toàn màn hình" không phản ứng gì — lỗi thật phát hiện: pl-16/pr-3 chỉ đẩy
+              NỘI DUNG (khối bo viền) vào giữa bằng flex+justify-center, nhưng chính CÁI DIV NGOÀI này vẫn
+              trải "inset-x-0" HẾT BỀ RỘNG cột 3D kể cả phần đệm trống 2 bên — div trong suốt (không có
+              nền) nên MẮT không thấy, nhưng vẫn là 1 lớp chặn chuột thật (z-10, pointer-events mặc định
+              auto) nằm ĐÈ LÊN đúng vùng 2 cụm nút đó, nuốt mất sự kiện click dù mắt nhìn thấy nút bình
+              thường. Test bằng click giả lập qua ref trước đó "qua" được vì click synthetic đó gọi thẳng
+              vào element, không đi qua hit-test thật của trình duyệt như chuột thật — nên không lộ ra lỗi
+              này. Fix đúng gốc: tắt pointer-events trên lớp NGOÀI (pointer-events-none), bật lại
+              pointer-events-auto CHỈ trên khối bo viền thật bên trong — vùng đệm trống 2 bên giờ "trong
+              suốt" cả với chuột, click xuyên qua thẳng xuống đúng 2 cụm nút bên dưới. */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 hidden justify-center pl-16 pr-3 md:flex">
+            {/* SỬA (phản hồi thật user: "cho khối này dài ra thêm" — max-w-2xl lúc mới dời vào cột giữa
+                hẹp hơn hẳn bề rộng thật của cột (đã trừ hao quá tay) — nới lên max-w-4xl, vẫn chừa lề 2
+                bên (px-3 ở div cha) để không chạm sát viền khung 3D.
+                SỬA tiếp (phản hồi thật user, khoanh đỏ 2 bên + mũi tên trên/dưới khung timeline: "cho dài
+                thêm như hình màu đỏ") — khi timeline đang mở, nới rộng hẳn ra max-w-6xl (gần hết bề ngang
+                cột giữa) VÀ cho các hàng track cao hơn (padding theo chiều dọc) để khung timeline có nhiều
+                không gian hơn, không chỉ co cụm ở giữa như khi đang gõ prompt thường.
+                SỬA tiếp (phản hồi thật user, khoanh đỏ 2 bên: "tăng chiều dài") — bỏ hẳn giới hạn max-w khi
+                timeline đang mở (max-w-none), tràn hết bề ngang cột giữa (chỉ còn pl-16/pr-3 của div cha
+                chừa lề). */}
+            <div
+              className={`pointer-events-auto relative flex w-full flex-col gap-2 rounded-2xl border border-zinc-500 bg-black p-3 ${
+                timelineOpen ? "max-w-none" : "max-w-4xl"
               }`}
-              title={scenePromptImageFile ? scenePromptImageFile.name : "Đính kèm ảnh"}
             >
-              🖼
-              <input
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    setScenePromptImageFile(file);
-                    setScenePromptError(null);
-                  }
-                }}
-              />
-            </label>
-            <input
-              type="text"
-              value={scenePromptText}
-              onChange={(e) => setScenePromptText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !scenePromptLoading) handleScenePromptSubmit();
-              }}
-              placeholder={
-                scenePromptImageFile
-                  ? `Đã đính kèm "${scenePromptImageFile.name}"...`
-                  : backgroundUrl
-                    ? "Mô tả cảnh muốn AI tự thêm nhân vật..."
-                    : "Đính kèm ảnh rồi mô tả cảnh muốn AI tự dựng..."
-              }
-              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950/90 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-fuchsia-500 focus:outline-none"
-            />
-            <select
-              value={scenePromptModel}
-              onChange={(e) => setScenePromptModel(e.target.value)}
-              title="Chọn model AI"
-              className="hidden shrink-0 rounded-lg border border-zinc-700 bg-zinc-950/90 px-2 py-2 text-xs text-zinc-300 focus:border-fuchsia-500 focus:outline-none sm:block"
-            >
-              {SCENE_PROMPT_MODELS.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={handleScenePromptSubmit}
-              disabled={scenePromptLoading || (!scenePromptImageFile && !backgroundUrl)}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-fuchsia-600 text-white hover:bg-fuchsia-500 disabled:cursor-not-allowed disabled:opacity-40"
-              title="Gửi"
-            >
-              {scenePromptLoading ? "…" : "↑"}
-            </button>
+              {/* SỬA (phản hồi thật user, khoanh đỏ 2 mũi tên trên/dưới: "nhấn mũi tên bên dưới cho khối
+                  viết prompt trôi xuống... muốn hiện hết như hiện tại thì nhấn mũi tên phần trên") — 2 nút
+                  mũi tên cố định ở GIỮA viền trên/dưới của khối, đè nhẹ ra ngoài (-top-3/-bottom-3) giống
+                  kiểu "tay cầm" thu gọn panel trái đã có (nút ‹/› cạnh panel Characters). Mũi tên DƯỚI
+                  luôn thu gọn (setPromptBarCollapsed(true)), mũi tên TRÊN luôn mở lại đầy đủ (false) —
+                  không phải 1 nút toggle duy nhất, đúng 2 hành vi cố định như user mô tả. */}
+              <button
+                type="button"
+                onClick={() => setPromptBarCollapsed(false)}
+                title="Hiện đầy đủ"
+                className="absolute -top-3 left-1/2 z-20 flex h-6 w-10 -translate-x-1/2 items-center justify-center rounded-full border border-zinc-600 bg-zinc-900 text-xs text-zinc-300 hover:border-fuchsia-500 hover:text-fuchsia-400"
+              >
+                ▲
+              </button>
+              <button
+                type="button"
+                onClick={() => setPromptBarCollapsed(true)}
+                title="Thu gọn"
+                className="absolute -bottom-3 left-1/2 z-20 flex h-6 w-10 -translate-x-1/2 items-center justify-center rounded-full border border-zinc-600 bg-zinc-900 text-xs text-zinc-300 hover:border-fuchsia-500 hover:text-fuchsia-400"
+              >
+                ▼
+              </button>
+
+              <div className="flex items-start gap-3">
+                <div className="flex min-w-0 flex-1 flex-col gap-3">
+                  {/* SỬA (phản hồi thật user, khoanh đỏ cả khối: "ẩn toàn bộ các khối này đi" — trước đó
+                      bấm Play chỉ ẩn mỗi ô viết prompt, hàng chip (character/camera/màu sắc/+/model/1080/
+                      16:9) + cột toggle hình-ảnh/video/Tạo bên phải vẫn còn hiện — giờ ẩn SẠCH toàn bộ,
+                      chỉ còn đúng khung timeline. Nút thoát lại prompt nằm NGAY trong khung timeline (xem
+                      "✕" cạnh "Scene" bên dưới), vì hàng chip chứa nút Play bị ẩn mất không còn bấm lại
+                      được từ đó nữa. */}
+                  {!timelineOpen && (
+                  <div className="flex flex-wrap items-center gap-3">
+                    {/* SỬA (phản hồi thật user, gửi ảnh mẫu icon ảnh: "xóa nút character và thay bằng biểu
+                        tượng ảnh bối cảnh này... hiện chữ Scene và làm tính năng này" — chip "character"
+                        trước đây CHỈ LÀ TĨNH (chưa có modal tham chiếu, để dành cho sau) — đổi hẳn thành
+                        nút CÓ chức năng thật: icon ảnh + tooltip "Scene", bấm mở file picker upload ảnh
+                        bối cảnh, dùng lại NGUYÊN handleBackgroundFile đã có (cùng hàm panel "Background"
+                        bên phải đang dùng) — không viết thêm luồng upload mới, tránh 2 nơi lưu lệch nhau.
+                        Viền tô fuchsia khi ĐÃ có ảnh bối cảnh (backgroundUrl), giống quy ước nút "Đính kèm
+                        ảnh" bên cạnh. */}
+                    <label
+                      className={`flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-zinc-700 hover:bg-zinc-600 ${
+                        backgroundUrl ? "ring-2 ring-fuchsia-500" : ""
+                      }`}
+                      title="Scene"
+                    >
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" className="text-zinc-200">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <circle cx="8.5" cy="9.5" r="1.5" fill="currentColor" stroke="none" />
+                        <path d="M3 16l5-5 4 4 3-3 6 6" />
+                      </svg>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) handleBackgroundFile(file);
+                        }}
+                      />
+                    </label>
+                    {/* SỬA (phản hồi thật user, gửi ảnh mẫu icon tam giác play: "thay nút camera bằng nút
+                        này, chỏ chuột vào hiển thị Play animation") — thay hẳn chip "camera" (icon máy
+                        ảnh, tĩnh "để dành cho sau") bằng icon tam giác play.
+                        SỬA tiếp (phản hồi thật user, gửi ảnh mẫu khung timeline topview.ai: "nhấn vào play
+                        thì ẩn ô viết prompt đi và hiện lên ô đã khoanh") — giờ CÓ chức năng thật: bấm toggle
+                        hiện/ẩn khung timeline (xem timelineOpen, thay chỗ ô viết prompt bên dưới).
+                        SỬA tiếp (phản hồi thật user: "thiết kế biểu tượng timeline") — icon tam giác play
+                        đơn thuần dễ gây hiểu lầm là nút Phát (đã có nút Phát/Dừng RIÊNG ngay trong khung
+                        timeline) — đổi hẳn sang 1 icon mini-timeline: 1 đường track ngang + 2 chấm thoi
+                        keyframe + 1 vạch playhead đứng, mô phỏng đúng bố cục ruler/keyframe/playhead của
+                        khung timeline thật bên dưới, nhận diện rõ ràng hơn là nút MỞ timeline. */}
+                    <button
+                      type="button"
+                      onClick={() => setTimelineOpen((v) => !v)}
+                      title="Timeline"
+                      className={`flex items-center gap-1.5 rounded-full px-3 py-0.5 text-base ${
+                        timelineOpen ? "bg-fuchsia-600 text-white" : "text-zinc-400 hover:bg-zinc-700"
+                      }`}
+                    >
+                      {/* SỬA (phản hồi thật user: "cho biểu tượng này to lên nhỏ quá", rồi "to thêm") —
+                          tăng kích thước icon h-4 w-4 → h-5 w-5 → h-6 w-6, dễ nhận ra hơn trong hàng chip. */}
+                      <svg viewBox="0 0 24 24" fill="none" className="h-6 w-6 shrink-0">
+                        <line x1="3" y1="12" x2="21" y2="12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                        <rect
+                          x="7"
+                          y="10"
+                          width="2.6"
+                          height="2.6"
+                          rx="0.4"
+                          transform="rotate(45 8.3 11.3)"
+                          fill={timelineOpen ? "currentColor" : "#22d3ee"}
+                        />
+                        <rect
+                          x="14.1"
+                          y="10"
+                          width="2.6"
+                          height="2.6"
+                          rx="0.4"
+                          transform="rotate(45 15.4 11.3)"
+                          fill={timelineOpen ? "currentColor" : "#22d3ee"}
+                        />
+                        <line
+                          x1="12"
+                          y1="5"
+                          x2="12"
+                          y2="19"
+                          stroke={timelineOpen ? "currentColor" : "#22d3ee"}
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                    </button>
+                    {/* SỬA (phản hồi thật user: "tạo lại nút play animation bên cạnh timeline" — icon tam
+                        giác play cũ đã bị thay hẳn bằng icon mini-timeline ở nút phía trên, giờ tách ra
+                        làm 1 nút RIÊNG ngay cạnh, dùng chung state/logic handleToggleTimelinePlayback với
+                        nút ▶/⏸ trong khung timeline nên 2 nút luôn đồng bộ trạng thái). */}
+                    <button
+                      type="button"
+                      onClick={handleToggleTimelinePlayback}
+                      title="Play animation"
+                      className={`flex items-center gap-1.5 rounded-full px-3 py-0.5 text-base ${
+                        timelinePlaying ? "bg-fuchsia-600 text-white" : "text-zinc-400 hover:bg-zinc-700"
+                      }`}
+                    >
+                      <svg viewBox="0 0 24 24" className="h-6 w-6 shrink-0">
+                        {timelinePlaying ? (
+                          <path d="M7 5h3v14H7zM14 5h3v14h-3z" fill="currentColor" />
+                        ) : (
+                          <path d="M7 4l13 8-13 8z" fill="#22d3ee" />
+                        )}
+                      </svg>
+                    </button>
+                    <span className="flex items-center gap-1.5 rounded-full px-3 py-0.5 text-base text-zinc-400" title="Chưa có — để dành cho sau">
+                      <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0">
+                        <circle cx="12" cy="12" r="9" fill="none" stroke="#22d3ee" strokeWidth="1.5" />
+                        <path d="M12 3a9 9 0 0 1 9 9h-9z" fill="#22d3ee" />
+                      </svg>
+                      màu sắc
+                    </span>
+
+                    <label
+                      className={`flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-zinc-700 text-base text-zinc-200 hover:bg-zinc-600 ${
+                        scenePromptImageFile ? "ring-2 ring-fuchsia-500" : ""
+                      }`}
+                      title={scenePromptImageFile ? scenePromptImageFile.name : "Đính kèm ảnh"}
+                    >
+                      +
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) {
+                            setScenePromptImageFile(file);
+                            setScenePromptError(null);
+                          }
+                        }}
+                      />
+                    </label>
+
+                    <div className="flex items-center gap-2 rounded-full border border-zinc-600 p-1">
+                      <select
+                        value={scenePromptModel}
+                        onChange={(e) => setScenePromptModel(e.target.value)}
+                        title="Chọn model AI"
+                        className="h-6 rounded-full bg-zinc-700 px-3 text-xs text-zinc-200 outline-none"
+                      >
+                        {SCENE_PROMPT_MODELS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="flex h-6 items-center rounded-full bg-zinc-700 px-3 text-xs text-zinc-400" title="Chưa có — để dành cho sau">
+                        1080
+                      </span>
+                      <span className="flex h-6 items-center rounded-full bg-zinc-700 px-3 text-xs text-zinc-400" title="Chưa có — để dành cho sau">
+                        16:9
+                      </span>
+                    </div>
+                    {scenePromptError && <span className="text-xs text-red-400">{scenePromptError}</span>}
+                  </div>
+                  )}
+
+                  {!timelineOpen && <div className="h-px bg-zinc-800" />}
+
+                  {!promptBarCollapsed &&
+                    (timelineOpen ? (
+                      // SỬA (phản hồi thật user, gửi ảnh mẫu khung timeline topview.ai: "nhấn vào play thì
+                      // ẩn ô viết prompt đi và hiện lên ô đã khoanh", sau đó "làm các khung như hình anh
+                      // gửi" — dựng ĐẦY ĐỦ các khung con khớp đúng ảnh mẫu (Scene/Add to Timeline, cụm
+                      // |</play/>|, xoá, "Auto keyframe"/"Snap", Current frame, Frame rate/Zoom/Start/End,
+                      // thước thời gian có vạch giây + playhead, mỗi hàng camera/nhân vật có chevron +
+                      // hàng con Transform/Motion kèm chấm thoi keyframe) — vẫn CHỈ GIAO DIỆN (xác nhận qua
+                      // AskUserQuestion), CHƯA ghi/kéo keyframe thật. Hàng camera/nhân vật + nhãn Motion
+                      // dùng ĐÚNG dữ liệu thật đã có (cameraList/characters/activeMotionByChar/
+                      // MOTION_LABELS), không bịa — chỉ vị trí chấm thoi/playhead là minh hoạ tĩnh.
+                      <div className="flex flex-col gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-300">
+                          {/* SỬA (phản hồi thật user: "ẩn toàn bộ các khối này đi" — hàng chip chứa nút
+                              Play (nơi mở khung timeline này) giờ bị ẩn luôn, không còn cách nào bấm lại
+                              để THOÁT khung timeline nữa — thêm nút "✕" riêng ngay trong khung này, luôn
+                              thấy được dù hàng chip phía trên có ẩn hay không). */}
+                          <button
+                            type="button"
+                            onClick={() => setTimelineOpen(false)}
+                            title="Đóng timeline"
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                          >
+                            ✕
+                          </button>
+                          <span className="rounded-md bg-zinc-800 px-2 py-1 font-medium text-white">Scene</span>
+                          <button type="button" className="rounded-md px-2 py-1 text-zinc-500 hover:text-zinc-300">
+                            Add to Timeline
+                          </button>
+                          <div className="mx-1 h-4 w-px bg-zinc-700" />
+                          <button type="button" title="Về đầu" className="text-zinc-400 hover:text-zinc-200">
+                            |&lt;
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleToggleTimelinePlayback}
+                            title={timelinePlaying ? "Dừng" : "Phát"}
+                            className="flex h-6 w-6 items-center justify-center rounded-full bg-zinc-700 hover:bg-zinc-600"
+                          >
+                            {timelinePlaying ? "⏸" : "▶"}
+                          </button>
+                          <button type="button" title="Về cuối" className="text-zinc-400 hover:text-zinc-200">
+                            &gt;|
+                          </button>
+                          <button type="button" title="Xoá" className="text-zinc-500 hover:text-red-400">
+                            🗑
+                          </button>
+                          {/* SỬA (phản hồi thật user: "bỏ nút auto keyframe và snap đi") — bỏ hẳn 2
+                              checkbox này, không chỉ ẩn, vì đang là UI minh hoạ chưa có logic thật phía
+                              sau (xem AskUserQuestion đã xác nhận: chỉ làm giao diện timeline). */}
+                          <span className="ml-2 text-zinc-500">Current frame</span>
+                          <span className="rounded bg-zinc-800 px-2 py-0.5">0</span>
+                          {/* SỬA (phản hồi thật user, gửi ảnh khoanh: "chuyển các nút này lên cùng dòng
+                              Scene") — gộp hàng Frame rate/Zoom/Start/End vào chung 1 hàng với Scene ở
+                              trên, không còn là hàng riêng bên dưới nữa. */}
+                          <div className="mx-1 h-4 w-px bg-zinc-700" />
+                          <span className="text-zinc-500">Frame rate</span>
+                          <span className="rounded bg-zinc-800 px-2 py-0.5">30</span>
+                          <span className="ml-2 text-zinc-500">Zoom</span>
+                          <input type="range" disabled className="h-1 w-16 accent-fuchsia-500" />
+                          <span className="ml-auto text-zinc-500">Start</span>
+                          <span className="rounded bg-zinc-800 px-2 py-0.5">0.0s</span>
+                          <span className="text-zinc-500">End</span>
+                          <span className="rounded bg-zinc-800 px-2 py-0.5">30.0s</span>
+                        </div>
+                        {/* SỬA (phản hồi thật user, gửi lại đúng ảnh mẫu topview.ai, khoanh đỏ: "thay vào
+                            đó là cái này làm như thế này") — đổi hẳn sang bố cục 2 CỘT khớp đúng ảnh mẫu:
+                            cột trái CỐ ĐỊNH (tên track + nhãn Transform/Motion), cột phải là lưới thời
+                            gian thật (đường kẻ dọc khớp đúng từng vạch giây của thước, chấm thoi keyframe
+                            + nhãn Motion đặt ĐÚNG VỊ TRÍ % theo thời gian, không còn nằm xuôi dòng cuối
+                            text nữa) — vẫn CHỈ GIAO DIỆN, vị trí keyframe/nhãn Motion là minh hoạ tĩnh
+                            (demo 4s/6s/2s..10s), chưa gắn với dữ liệu animation thật nào. TOTAL_S/pctOf là
+                            2 hằng số/hàm dùng chung cho cả thước lẫn lưới, đảm bảo luôn khớp % tuyệt đối. */}
+                        {(() => {
+                          const TOTAL_S = 30;
+                          const pctOf = (s: number) => `${(s / TOTAL_S) * 100}%`;
+                          const tracks: { id: string; name: string; rows: { label: string; keyframeAt?: number; motionLabel?: string; motionStart?: number; motionEnd?: number }[] }[] =
+                            [
+                              ...cameraList.map((cam) => ({ id: cam.id, name: cam.name, rows: [{ label: "Transform", keyframeAt: 4 }] })),
+                              ...characters.map((c) => {
+                                const motionKey = activeMotionByChar[c.url] ?? null;
+                                const motionLabel = motionKey ? MOTION_LABELS[motionKey] ?? motionKey : undefined;
+                                const rows = [];
+                                if (!c.rawScale) rows.push({ label: "Motion", motionLabel, motionStart: 2, motionEnd: 10 });
+                                // SỬA (phản hồi thật user, gửi ảnh mẫu topview.ai: "khi đã chọn nhân vật vào
+                                // path thì xuất hiện ô path") — thêm hàng "Path" riêng (giống hàng Motion,
+                                // cùng cơ chế pill motionLabel/motionStart/motionEnd có sẵn) CHỈ khi nhân
+                                // vật này ĐANG thật sự được 1 path gán làm đích (pathList[].targetUrl, báo
+                                // lên từ setPathTarget) — dùng ĐÚNG dữ liệu thật (có path hay không), chỉ vị
+                                // trí/độ dài pill "Path walk" là minh hoạ tĩnh (chưa có tiến trình đi dọc
+                                // path thật theo thời gian timeline để vẽ chính xác).
+                                const hasPath = pathList.some((p) => p.targetUrl === c.url);
+                                if (hasPath) rows.push({ label: "Path", motionLabel: "Path walk", motionStart: 0, motionEnd: 8 });
+                                rows.push({ label: "Transform", keyframeAt: 6 });
+                                return { id: c.url, name: c.name, rows };
+                              }),
+                            ];
+                          // SỬA (phản hồi thật user: "khống chế chiều cao như cho 1 nhân vật thôi, khi có từ
+                          // 2 nhân vật trở đi — khi muốn xem ta dùng chuột cuộn lên") — không cho khung
+                          // timeline cao thêm vô hạn theo số track nữa. Chiều cao hàng track 1 nhân vật
+                          // thường (Motion + Transform, chưa tính tên track) = 2 * ROW_H; cộng thêm 1 ROW_H
+                          // cho chính hàng tên track => chốt maxHeight = 3 * ROW_H, phần dư (từ nhân vật/
+                          // camera thứ 2 trở đi) nằm trong 1 khối overflow-y-auto DUY NHẤT bọc CẢ 2 cột
+                          // (tên track + lưới thời gian) để cuộn chuột luôn khớp hàng giữa 2 cột — không
+                          // tách 2 vùng cuộn riêng (sẽ lệch hàng khi cuộn). Ruler (thước giây) nằm NGOÀI
+                          // vùng cuộn này nên luôn cố định phía trên.
+                          // SỬA (phản hồi thật user: giảm liên tiếp h-12→h-10→h-8, tăng lại dần h-8→h-10→
+                          // h-11→h-12, rồi "giảm chiều cao ... đang cao" — lùi về h-9).
+                          // SỬA tiếp (phản hồi thật user, gửi ảnh 2 nhân vật Nữ_5/Nam_4: "khi có từ 2 nhân
+                          // vật thì giảm chiều cao của các ô TÊN NHÂN VẬT xuống để thêm dòng tên nhân vật
+                          // tiếp theo", sau đó "các ô Motion và Transform cũng giảm" — áp dụng CÙNG mức giảm
+                          // cho cả 3 loại hàng khi có từ 2 track trở lên, không chỉ riêng hàng tên nữa).
+                          // SỬA tiếp (phản hồi thật user, khoanh đỏ cả khối: "tăng chiều cao cho toàn bộ
+                          // khối này") — tăng vùng cuộn hiển thị (scrollMaxHeight) để thấy được nhiều track
+                          // hơn 1 nhân vật trước khi phải cuộn, không đụng tới chiều cao từng hàng.
+                          const ROW_H = 36; // px, khớp h-9 — chiều cao mặc định khi chỉ có 1 track
+                          const COMPACT_ROW_H = 24; // chiều cao khi có từ 2 track trở lên (tên/Motion/Transform đều giảm)
+                          const trackRowH = tracks.length > 1 ? COMPACT_ROW_H : ROW_H;
+                          const NAME_ROW_H = trackRowH;
+                          const scrollMaxHeight = ROW_H * 5;
+                          return (
+                            <div className="relative text-xs">
+                              <div className="flex">
+                                <div className="h-7 w-28 shrink-0" />
+                                <div className="min-w-0 flex-1 border-l border-zinc-800">
+                                  {/* Thước thời gian — vạch giây tĩnh (0s..30s, bước 2s), cùng % với lưới bên dưới. */}
+                                  <div className="flex h-7 items-end border-b border-zinc-800 text-[10px] text-zinc-600">
+                                    {Array.from({ length: TOTAL_S / 2 + 1 }, (_, i) => i * 2).map((s) => (
+                                      <span key={s} className="flex-1 border-l border-zinc-800 pl-1">
+                                        {s}s
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex overflow-y-auto" style={{ maxHeight: tracks.length > 0 ? `${scrollMaxHeight}px` : undefined }}>
+                                <div className="w-28 shrink-0">
+                                  {tracks.length === 0 && <p className="py-2 text-center text-[11px] text-zinc-600">Chưa có camera/nhân vật nào.</p>}
+                                  {tracks.map((t) => (
+                                    <div key={t.id}>
+                                      <div className="flex items-center gap-1 text-zinc-200" style={{ height: `${NAME_ROW_H}px` }}>
+                                        <span className="text-zinc-500">▾</span>
+                                        <span className="truncate">{t.name}</span>
+                                      </div>
+                                      {t.rows.map((r) => (
+                                        <div key={r.label} className="flex items-center pl-4 text-zinc-500" style={{ height: `${trackRowH}px` }}>
+                                          {r.label}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ))}
+                                </div>
+                                <div className="relative min-w-0 flex-1 border-l border-zinc-800">
+                                  {/* Playhead minh hoạ — kéo dài suốt chiều cao toàn bộ track bên dưới. */}
+                                  <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-fuchsia-500" style={{ left: pctOf(9.28) }} />
+                                  {tracks.map((t) => (
+                                    <div key={t.id}>
+                                      <div className="border-b border-zinc-900" style={{ height: `${NAME_ROW_H}px` }} />
+                                      {t.rows.map((r) => (
+                                        <div key={r.label} className="relative border-b border-zinc-900" style={{ height: `${trackRowH}px` }}>
+                                          {r.keyframeAt !== undefined && (
+                                            <div
+                                              className="absolute top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rotate-45 border border-zinc-400 bg-zinc-900"
+                                              style={{ left: pctOf(r.keyframeAt) }}
+                                            />
+                                          )}
+                                          {r.motionLabel && r.motionStart !== undefined && r.motionEnd !== undefined && (
+                                            <div
+                                              className="absolute top-1/2 -translate-y-1/2 truncate rounded bg-fuchsia-600/30 px-1.5 py-0.5 text-[10px] text-fuchsia-300"
+                                              style={{ left: pctOf(r.motionStart), width: pctOf(r.motionEnd - r.motionStart) }}
+                                            >
+                                              {r.motionLabel}
+                                            </div>
+                                          )}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    ) : (
+                      <textarea
+                        value={scenePromptText}
+                        onChange={(e) => setScenePromptText(e.target.value)}
+                        rows={1}
+                        placeholder={
+                          scenePromptImageFile
+                            ? `Đã đính kèm "${scenePromptImageFile.name}"...`
+                            : backgroundUrl
+                              ? "Mô tả cảnh muốn AI tự thêm nhân vật..."
+                              : "Đính kèm ảnh rồi mô tả cảnh muốn AI tự dựng..."
+                        }
+                        className="w-full resize-none bg-transparent text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
+                      />
+                    ))}
+                </div>
+
+                {!timelineOpen && !promptBarCollapsed && (
+                  <div className="flex w-36 shrink-0 flex-col gap-3">
+                    <div
+                      className="flex flex-col overflow-hidden rounded-2xl border border-fuchsia-500/60 bg-black"
+                      style={{ boxShadow: "0 0 10px -2px rgba(217,70,239,0.6)" }}
+                    >
+                      {/* SỬA (phản hồi thật user, khoanh đỏ cả khối chip/textarea/toggle/Tạo: "cho chiều
+                          cao của các khối này giảm xuống 1 ít", rồi "giảm tiếp") — giảm padding dọc
+                          (py-2.5 → py-2 → py-1.5) của 3 nút toggle + nút Tạo, cộng với rows=1 ở textarea
+                          phía trên — hạ chiều cao tổng thể cả khối mà không đổi bố cục. */}
+                      <button
+                        type="button"
+                        onClick={() => router.push("/video-tu-y-tuong?tab=hinh-anh")}
+                        className="px-4 py-1.5 text-sm font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                      >
+                        hình ảnh
+                      </button>
+                      <div className="h-px bg-zinc-700" />
+                      <button
+                        type="button"
+                        onClick={() => router.push("/video-tu-y-tuong?tab=video")}
+                        className="px-4 py-1.5 text-sm font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                      >
+                        video
+                      </button>
+                      <div className="h-px bg-zinc-700" />
+                      <button type="button" className="bg-zinc-200 px-4 py-1.5 text-sm font-medium text-zinc-900">
+                        3D Builder
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleScenePromptSubmit}
+                      disabled={scenePromptLoading || (!scenePromptImageFile && !backgroundUrl)}
+                      style={{ boxShadow: "0 0 32px -3px rgba(217,70,239,0.8)" }}
+                      className="rounded-2xl border-2 border-fuchsia-500 bg-fuchsia-500/20 py-1.5 text-base font-semibold text-white hover:bg-fuchsia-500/30 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {scenePromptLoading ? "Đang tạo..." : "Tạo"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         </div>
 
         {/* Cột phải — thông số. ẨN HẲN dưới md, xem ngăn kéo "right" ở cuối file. */}
-        <div className="hidden w-80 shrink-0 overflow-y-auto border-l border-zinc-800 p-4 text-sm md:block">
+        <div className="hidden w-80 shrink-0 overflow-y-auto border-l border-zinc-800 px-4 pb-4 pt-14 text-sm md:block">
           {cameraPreviewSection}
           {cameraPanelBody ?? characterPanelBody ?? pathPanelBody ?? rightPanelBody}
         </div>
       </div>
+
+      {/* SỬA (phản hồi thật user: "vẫn còn khối đen ngoài" — xác nhận qua AskUserQuestion: ý chỉ dải đen
+          ngang HẾT CHIỀU RỘNG MÀN HÌNH (bản trước đặt khối prompt làm 1 ROW RIÊNG, sibling SAU `<div
+          className="flex min-h-0 flex-1">` 3 cột trái/giữa/phải — nên nó trải full page width, nằm lan
+          cả xuống dưới dải icon trái lẫn panel phải, tạo cảm giác 1 "khối đen" tách biệt cắt ngang màn
+          hình, khác hẳn bố cục gốc bên "Video từ ý tưởng" (trang đó CHỈ 1 cột, không có dải icon/panel 2
+          bên nên không gặp vấn đề này). Fix đúng gốc: dời hẳn khối này vào BÊN TRONG cột giữa (khung 3D,
+          xem {`<div className="relative flex min-w-0 flex-1 ...">`} phía trên) — absolute ghim đáy CỘT
+          GIỮA (không phải đáy toàn trang), width tự giới hạn đúng bằng cột giữa, không còn lan ra ngoài
+          dải icon/panel 2 bên nữa — xem bản chèn thật ở ngay trước thẻ đóng cột giữa bên trên. */}
 
       {/* Thanh tab ngang DƯỚI CÙNG — chỉ hiện trên di động (dưới md), thay cho dải icon dọc bên trái vốn
           chiếm quá nhiều chiều rộng màn hình hẹp. Bấm vào 1 tab mở ngăn kéo toàn màn hình tương ứng. */}
@@ -2071,6 +3169,30 @@ export default function ThreeDBuilderClient() {
             setLightModalOpen(false);
           }}
         />
+      )}
+
+      {/* SỬA (phản hồi thật user: "làm thêm nút 1 chọn vị trí... xác nhận qua AskUserQuestion: mở khung
+          xem trước giống hệt modal bên Video từ ý tưởng" — modal đó bên kia nhúng RIÊNG 1 bản 3D vì trang
+          đó không có khung 3D thường trực; 3D Builder LUÔN có sẵn khung 3D thật ở giữa trang rồi, nên
+          modal này chỉ cần phóng to ảnh 2D gốc để đối chiếu, không nhúng thêm bản 3D thứ 2 (trùng lặp). */}
+      {sceneViewerOpen && backgroundUrl && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/70 p-6" onClick={() => setSceneViewerOpen(false)}>
+          <div className="relative max-h-full max-w-3xl" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => setSceneViewerOpen(false)}
+              title="Đóng"
+              className="absolute -right-2 -top-2 z-10 flex h-8 w-8 items-center justify-center rounded-full bg-zinc-900 text-sm text-white shadow hover:bg-zinc-700"
+            >
+              ✕
+            </button>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={backgroundUrl} alt="" className="max-h-[80vh] max-w-full rounded-lg border border-zinc-700 object-contain" />
+            <p className="mt-2 text-center text-xs text-zinc-400">
+              Khung 3D chính giữa trang đã dựng theo đúng ảnh này — đóng lại để xem/chỉnh tiếp bên đó.
+            </p>
+          </div>
+        </div>
       )}
     </div>
   );

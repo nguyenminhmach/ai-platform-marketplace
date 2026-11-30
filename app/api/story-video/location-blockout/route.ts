@@ -45,7 +45,7 @@ export async function POST(req: Request) {
     const cached = await getLocationBlockout(userId, imageUrl).catch(() => null);
     if (cached) return Response.json(cached);
 
-    const result = await generateLocationBlockout(imageUrl);
+    const result = await generateLocationBlockout(imageUrl, userId);
     await saveLocationBlockout(userId, { imageUrl, ...result }).catch(() => {
       // Lưu DB lỗi (bảng chưa tồn tại, mất kết nối...) không chặn trả kết quả cho khách — chỉ mất tác
       // dụng cache cho lần sau, khách vẫn thấy khối 3D bình thường ở lần này.

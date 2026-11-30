@@ -1136,12 +1136,111 @@ async function estimateLocationHorizon(imageUrl: string): Promise<number> {
   }
 }
 
+// SỬA (phản hồi thật user: gửi ảnh chụp "mảng đất nổi lềnh bềnh" + "sam của 2 tab khác nhau" — gốc vấn
+// đề: SAM-3 không phải lúc nào cũng trả về 1 vùng đất LIỀN KHỐI, có ảnh ra nhiều mảnh nhỏ rời rạc (cỏ/lá
+// tách lẻ) — route cache theo ĐÚNG imageUrl (xem app/api/story-video/location-blockout/route.ts), nên 2
+// lần upload CÙNG 1 ảnh nhưng ra URL khác nhau sẽ gọi lại SAM-3 riêng, và SAM-3 không đảm bảo ra cùng 1
+// kết quả mỗi lần gọi — có lần ra 1 khối liền (đẹp), có lần ra nhiều mảnh vụn (lỗi nổi lềnh bềnh khi phủ
+// lên sàn 3D, xem LocationPositionStage3D.tsx dòng ~3227). Xử lý bằng flood-fill tìm connected component
+// LỚN NHẤT trong mask (4-liên-thông theo alpha>10), xoá sạch (alpha=0) mọi mảnh còn lại — luôn ra ĐÚNG 1
+// vùng liền duy nhất, ổn định bất kể SAM-3 trả rời rạc hay không. Dùng `sharp` (đã có sẵn trong
+// dependencies, dùng raw()/toBuffer để thao tác trực tiếp buffer pixel, không cần thư viện CCL riêng).
+async function keepLargestMaskRegion(maskUrl: string): Promise<Buffer | null> {
+  try {
+    const res = await fetch(maskUrl);
+    if (!res.ok) return null;
+    const inputBuffer = Buffer.from(await res.arrayBuffer());
+    const { data, info } = await sharp(inputBuffer).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const { width, height, channels } = info;
+    const total = width * height;
+    const alphaAt = (idx: number) => data[idx * channels + (channels - 1)];
+
+    const visited = new Uint8Array(total);
+    const compId = new Int32Array(total).fill(-1);
+    const stack = new Int32Array(total);
+    const sizes: number[] = [];
+    let currentId = 0;
+
+    for (let idx = 0; idx < total; idx++) {
+      if (visited[idx] || alphaAt(idx) <= 10) {
+        visited[idx] = 1;
+        continue;
+      }
+      let sp = 0;
+      stack[sp++] = idx;
+      visited[idx] = 1;
+      compId[idx] = currentId;
+      let size = 0;
+      while (sp > 0) {
+        const cur = stack[--sp];
+        size++;
+        const x = cur % width;
+        const y = (cur / width) | 0;
+        if (x > 0) {
+          const n = cur - 1;
+          if (!visited[n] && alphaAt(n) > 10) {
+            visited[n] = 1;
+            compId[n] = currentId;
+            stack[sp++] = n;
+          }
+        }
+        if (x < width - 1) {
+          const n = cur + 1;
+          if (!visited[n] && alphaAt(n) > 10) {
+            visited[n] = 1;
+            compId[n] = currentId;
+            stack[sp++] = n;
+          }
+        }
+        if (y > 0) {
+          const n = cur - width;
+          if (!visited[n] && alphaAt(n) > 10) {
+            visited[n] = 1;
+            compId[n] = currentId;
+            stack[sp++] = n;
+          }
+        }
+        if (y < height - 1) {
+          const n = cur + width;
+          if (!visited[n] && alphaAt(n) > 10) {
+            visited[n] = 1;
+            compId[n] = currentId;
+            stack[sp++] = n;
+          }
+        }
+      }
+      sizes.push(size);
+      currentId++;
+    }
+    if (currentId <= 1) return null; // rỗng hoặc đã sẵn 1 khối liền duy nhất -- không cần xử lý gì thêm
+
+    let bestId = 0;
+    let bestSize = sizes[0];
+    for (let i = 1; i < sizes.length; i++) {
+      if (sizes[i] > bestSize) {
+        bestSize = sizes[i];
+        bestId = i;
+      }
+    }
+    for (let idx = 0; idx < total; idx++) {
+      if (compId[idx] !== bestId) {
+        const base = idx * channels;
+        for (let c = 0; c < channels; c++) data[base + c] = 0;
+      }
+    }
+    return await sharp(data, { raw: { width, height, channels } }).png().toBuffer();
+  } catch (err) {
+    console.error("[keepLargestMaskRegion] Lỗi lọc mask, giữ nguyên mask gốc:", err);
+    return null;
+  }
+}
+
 // Dựng dữ liệu vị trí 3D thô cho 1 ảnh bối cảnh — gọi 3 model AI nhẹ song song (ước lượng độ sâu + phân
 // vùng mặt đất + ước lượng chân trời), KHÔNG phải model tạo ảnh/video (rẻ hơn rất nhiều — depth gần như
 // miễn phí, sam-3 khoảng $0.005/ảnh, Gemini ~18đ/lượt, xem phân tích chi phí đã lưu memory). Hàm này chỉ
 // gọi AI lấy số liệu thô, tách riêng để test/gọi lại độc lập không tốn thêm tiền — việc hiệu chuẩn vị
 // trí 2D<->3D thật từ các kết quả này nằm ở LocationPositionStage3D.tsx (buildGroundDepthCalibration).
-export async function generateLocationBlockout(imageUrl: string): Promise<LocationBlockoutResult> {
+export async function generateLocationBlockout(imageUrl: string, userId: string): Promise<LocationBlockoutResult> {
   // SỬA (phản hồi thật user, debug 2026-10-24 -- tra đúng tài liệu API Fal.ai thật xác nhận): tham số
   // "include_mask" KHÔNG TỒN TẠI trong schema thật của fal-ai/sam-3/image (danh sách đúng: image_url,
   // prompt, point_prompts, box_prompts, apply_mask, sync_mode, output_format, return_multiple_masks,
@@ -1184,7 +1283,32 @@ export async function generateLocationBlockout(imageUrl: string): Promise<Locati
     estimateLocationHorizon(imageUrl),
   ]);
   const img = depthResult?.image as { url?: string } | undefined;
-  return { depthImageUrl: img?.url ?? null, groundMaskUrl: masks?.[0]?.url ?? null, horizonY };
+  const rawGroundMaskUrl = masks?.[0]?.url ?? null;
+
+  // Lọc mask về đúng 1 vùng đất liền khối duy nhất (xem keepLargestMaskRegion ở trên) rồi mirror kết quả
+  // đã lọc lên Storage của mình — cùng pattern mirrorImageToStorage (bucket "story-video-scene-images"
+  // đã có sẵn cho ảnh cảnh). null (không lọc được gì, hoặc mask gốc rỗng) thì giữ nguyên URL SAM-3 gốc.
+  let groundMaskUrl = rawGroundMaskUrl;
+  if (rawGroundMaskUrl) {
+    const filtered = await keepLargestMaskRegion(rawGroundMaskUrl);
+    if (filtered) {
+      try {
+        const filePath = `${userId}/${randomUUID()}-ground-mask.png`;
+        const supabase = getSupabaseAdmin();
+        const { error } = await supabase.storage.from("story-video-scene-images").upload(filePath, filtered, { contentType: "image/png", upsert: true });
+        if (!error) {
+          const { data: publicUrlData } = supabase.storage.from("story-video-scene-images").getPublicUrl(filePath);
+          groundMaskUrl = publicUrlData.publicUrl;
+        } else {
+          console.error("[generateLocationBlockout] Upload mask đã lọc lỗi, giữ mask gốc:", error.message);
+        }
+      } catch (err) {
+        console.error("[generateLocationBlockout] Lỗi upload mask đã lọc, giữ mask gốc:", err);
+      }
+    }
+  }
+
+  return { depthImageUrl: img?.url ?? null, groundMaskUrl, horizonY };
 }
 
 export function extractImageUrl(falPayload: Record<string, unknown>): string | undefined {

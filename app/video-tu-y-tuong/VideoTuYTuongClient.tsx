@@ -2332,6 +2332,14 @@ export default function VideoTuYTuongClient({
   // chỉ thêm state RIÊNG cho shell mới: ảnh tham chiếu đính kèm thẳng vào prompt (nút "+"/"@"), tab
   // hình ảnh/video, và modal chọn ảnh kiểu Higgsfield (xem components/reference-elements/ReferencePickerModal).
   const [promptMediaTab, setPromptMediaTab] = useState<"hinh-anh" | "video">("video");
+  // SỬA (phản hồi thật user: nút "hình ảnh"/"video" bên thanh prompt của trang /3d-builder điều hướng
+  // NGƯỢC lại trang này kèm ?tab=... — đọc query string 1 lần lúc mount để mở đúng tab khách vừa chọn
+  // bên đó, thay vì luôn mặc định "video". Dùng window.location.search thuần (không useSearchParams)
+  // để khỏi phải bọc thêm <Suspense> quanh cả trang — page.tsx hiện là Server Component, không có sẵn.
+  useEffect(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    if (tab === "hinh-anh" || tab === "video") setPromptMediaTab(tab);
+  }, []);
   const [promptImages, setPromptImages] = useState<string[]>([]);
   // Loại + tên của ảnh gắn vào prompt khi ảnh đó đến từ kho tham chiếu (keyed theo url) — ảnh tải thô
   // ở tab "Tải lên" không có mặt trong map này (coi như không rõ loại). Dùng để biết ảnh nào là "địa
@@ -3535,9 +3543,8 @@ export default function VideoTuYTuongClient({
           <Link href="/" className="block rounded-lg px-3 py-2 text-zinc-300 hover:bg-zinc-900 hover:text-white">
             trang chủ
           </Link>
-          <Link href="/3d-builder" className="block rounded-lg px-3 py-2 text-zinc-300 hover:bg-zinc-900 hover:text-white">
-            3D Builder
-          </Link>
+          {/* SỬA (phản hồi thật user: xoá link "3D Builder" ở sidebar — đã có nút "3D Builder" riêng
+              ngay trong khối prompt (hình ảnh/video/3D Builder), để lại đây bị trùng thừa. */}
           <span className="block rounded-lg border border-fuchsia-500/60 bg-zinc-700 px-3 py-2 font-medium text-fuchsia-400">không gian cho mọi ý tưởng</span>
           <Link href="/reference-elements" className="block rounded-lg px-3 py-2 text-zinc-300 hover:bg-zinc-900 hover:text-white">
             hình ảnh tham chiếu
@@ -4130,6 +4137,18 @@ export default function VideoTuYTuongClient({
                     <button type="button" className="bg-zinc-200 px-4 py-2.5 text-sm font-medium text-zinc-900">
                       video
                     </button>
+                    <div className="h-px bg-zinc-700" />
+                    {/* SỬA (phản hồi thật user: "làm thêm 1 nút nữa... 3 là 3D Builder" — thêm nút thứ 3
+                        xếp chung cột dọc với hình-ảnh/video, điều hướng thẳng sang trang /3d-builder có
+                        sẵn (cùng đích đến với link "3D Builder" ở sidebar trái) — khác 2 nút kia (đổi
+                        promptMediaTab tại chỗ), nút này rời hẳn trang hiện tại nên dùng router.push. */}
+                    <button
+                      type="button"
+                      onClick={() => router.push("/3d-builder")}
+                      className="px-4 py-2.5 text-sm font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      3D Builder
+                    </button>
                   </div>
 
                   <button
@@ -4388,6 +4407,16 @@ export default function VideoTuYTuongClient({
                       className="px-4 py-2.5 text-sm font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
                     >
                       video
+                    </button>
+                    <div className="h-px bg-zinc-700" />
+                    {/* SỬA (phản hồi thật user: "trong tab hình ảnh cũng vậy" — mirror đúng nút "3D
+                        Builder" vừa thêm ở tab video, cùng điều hướng /3d-builder. */}
+                    <button
+                      type="button"
+                      onClick={() => router.push("/3d-builder")}
+                      className="px-4 py-2.5 text-sm font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                    >
+                      3D Builder
                     </button>
                   </div>
 
