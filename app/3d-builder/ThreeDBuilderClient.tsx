@@ -318,6 +318,35 @@ export default function ThreeDBuilderClient() {
   // prompt — danh sách camera/nhân vật dùng THẬT `cameraList`/`characters` đã có sẵn, không bịa dữ liệu.
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [timelinePlaying, setTimelinePlaying] = useState(false);
+  // SỬA (phản hồi thật user, gửi video mẫu topview.ai gõ số vào ô "End" — 10, 3, 30 — thấy thước giây
+  // kéo dài/ngắn lại ngay) — làm tính năng NÀY TRƯỚC trong số các ô timeline còn là giao diện tĩnh: "End"
+  // giờ là input số thật, điều khiển tổng thời lượng timeline (TOTAL_S, dùng để vẽ thước giây + % vị trí
+  // mọi pill/keyframe trong lưới bên dưới — xem IIFE dựng `tracks` ngay sau toolbar này). "Start"/Frame
+  // rate/Zoom vẫn là UI tĩnh như cũ, chưa trong phạm vi lần này.
+  const [timelineEndS, setTimelineEndS] = useState(30);
+  // SỬA (phản hồi thật user, video mẫu topview.ai: "khi thanh trượt thời gian trượt qua thời gian chuyển
+  // động nhân vật phải dừng" — kéo/bấm vào thước giây để scrub playhead tới 1 mốc giây bất kỳ, xem đúng
+  // dáng nhân vật tại mốc đó, và nhân vật phải DỪNG hẳn (về dáng đứng mặc định) khi playhead ra khỏi
+  // khoảng [start,end] của pill Motion — xem effect đồng bộ bên dưới + scrubTimelineTo/handleRulerPointerDown).
+  const [timelineCurrentS, setTimelineCurrentS] = useState(0);
+  // SỬA (phản hồi thật user, video mẫu topview.ai: bấm Play chạy playhead thật) — timelineEndSRef đọc fresh
+  // trong tick() của requestAnimationFrame (closure dài hạn, không re-tạo mỗi lần timelineEndS đổi); 2 ref
+  // còn lại quản lý vòng lặp rAF của handleToggleTimelinePlayback (id để huỷ lúc Pause/unmount, timestamp
+  // frame trước để tính deltaS thật giữa 2 khung hình).
+  const timelineEndSRef = useRef(timelineEndS);
+  timelineEndSRef.current = timelineEndS;
+  // SỬA (phát hiện lúc TEST THẬT trong Browser pane: requestAnimationFrame KHÔNG hề chạy — 0 lần gọi sau
+  // 2 giây thực đo bằng script — vì rAF phụ thuộc chu kỳ compositor/vẽ khung hình thật của tab, một số môi
+  // trường render tab nền/tự động hoá không tự kích hoạt chu kỳ đó nếu không có thao tác khiến trình duyệt
+  // THẬT SỰ vẽ lại màn hình) — đổi hẳn sang setInterval, không phụ thuộc compositor, chạy đều đặn bất kể
+  // tab có đang hiển thị/focus hay không — phù hợp hơn cho "đồng hồ scene" phải chạy liên tục.
+  const timelinePlaybackIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const timelineLastTsRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (timelinePlaybackIntervalRef.current !== null) clearInterval(timelinePlaybackIntervalRef.current);
+    };
+  }, []);
 
   const [characters, setCharacters] = useState<PositionedCharacter[]>([]);
   const nextCharIdRef = useRef(1);
@@ -362,6 +391,19 @@ export default function ThreeDBuilderClient() {
   // nguồn sự thật thật sự (mixer đang chạy clip nào) nằm trong LocationPositionStage3D qua
   // stageRef.current.setCharacterMotion(); state này chỉ đồng bộ theo, không điều khiển ngược.
   const [activeMotionByChar, setActiveMotionByChar] = useState<Record<string, string | null>>({});
+  // SỬA (phản hồi thật user, gửi video mẫu topview.ai: "bấm giữ cạnh phải khối Medium Run rồi kéo qua-lại
+  // để kéo dài/rút ngắn thời lượng" — xác nhận qua chat: thanh trượt kéo-dãn clip THÊM VÀO bên cạnh bảng
+  // nổi Trim/Speed hiện có, thao tác trực tiếp trên timeline) — khoảng thời gian (giây, theo trục
+  // timelineEndS) mà pill "Motion" của TỪNG nhân vật chiếm trên timeline — key = characterUrl. Khởi tạo
+  // mặc định {start:0, end:min(8, timelineEndS)} ngay khi gán 1 động tác mới (xem handleApplyMotion-style
+  // onClick trong motionsPanelBody), xoá khỏi map khi bấm "Dừng" (về bind pose). Chỉ ảnh hưởng ĐỘ RỘNG pill
+  // hiển thị trên timeline hiện tại — CHƯA nối với engine phát thật theo đúng mốc giây scene (timeline
+  // chưa có đồng hồ phát thật, "Current frame" vẫn tĩnh — xem ghi chú ở các SỬA khác cùng khu vực).
+  const [motionRangeByChar, setMotionRangeByChar] = useState<Record<string, { start: number; end: number }>>({});
+  // SỬA (phản hồi thật user: "path walk chưa điều chỉnh được") — y hệt motionRangeByChar ở trên nhưng dành
+  // riêng cho pill "Path walk" (hàng Path) — tách state RIÊNG vì 1 nhân vật có thể vừa chạy Motion vừa đi
+  // trên Path cùng lúc, mỗi pill cần khoảng [start,end] độc lập trên timeline, dùng chung map sẽ đè lên nhau.
+  const [pathRangeByChar, setPathRangeByChar] = useState<Record<string, { start: number; end: number }>>({});
   // SỬA (phản hồi thật user: "kéo tay nhân vật tới 1 toạ độ, cánh tay tự uốn theo, lưu lại đặt tên, gọi
   // lại bằng tên") — poseEditActive: nhân vật ĐANG CHỌN có đang ở chế độ "chỉnh dáng tay" hay không (2 quả
   // cầu tay cầm IK đang hiện trong khung 3D); customPoseNames: danh sách TOÀN BỘ dáng đã lưu (không gắn
@@ -445,7 +487,11 @@ export default function ThreeDBuilderClient() {
   // selectedCharacterUrl/selectedTransform/renamingChar ở trên (characterPanelBody), chỉ là bản dành cho
   // camera — 2 panel ĐỘC LẬP nhau, không dùng chung state vì camera và nhân vật không bao giờ chọn đồng
   // thời (component 3D chỉ attach gizmo cho 1 vật tại 1 thời điểm).
-  const [cameraList, setCameraList] = useState<{ id: string; name: string }[]>([]);
+  // SỬA (phản hồi thật user: "gộp nhân vật" giờ cho gộp CẢ camera) — thêm groupId (camera không có mảng
+  // state đầy đủ như characters[] nên groupId sống trong userData của vật thể camera, báo ngược qua đây —
+  // xem setCameraGroupId/reportCamerasList bên LocationPositionStage3D.tsx) để panel biết hiện đúng badge
+  // "Đang gộp với" + trạng thái nút chip khi camera đang nằm trong 1 nhóm.
+  const [cameraList, setCameraList] = useState<{ id: string; name: string; groupId?: string | null }[]>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<string | null>(null);
   const selectedCameraIdRef = useRef<string | null>(null);
   const [selectedCameraTransform, setSelectedCameraTransform] = useState<CameraTransformInfo | null>(null);
@@ -604,20 +650,36 @@ export default function ThreeDBuilderClient() {
   // gán sẵn (activeMotionByChar) gọi lại setCharacterMotion để đảm bảo đang chạy trong lưới 3D. Bấm Dừng
   // → gọi setCharacterMotion(url, null) cho từng nhân vật đó, về lại dáng đứng mặc định. Không đụng tới
   // Prop (rawScale) vì Prop không có hàng Motion.
+  // SỬA (phản hồi thật user, video mẫu topview.ai: bấm Play — playhead TỰ chạy theo thời gian thật, dáng
+  // nhân vật bám đúng playhead, dừng hẳn khi playhead qua khỏi khoảng gán động tác, y hệt hành vi scrub tay
+  // đã làm trước đó) — bỏ hẳn cách cũ "gọi setCharacterMotion cho MỌI nhân vật phát lặp vô hạn độc lập với
+  // playhead" (2 cơ chế chạy song song sẽ giành quyền điều khiển action lẫn nhau, giật hình) — giờ Play chỉ
+  // đơn giản là CHẠY playhead (timelineCurrentS) bằng requestAnimationFrame theo delta thời gian thật, quay
+  // về 0 khi chạm End (loop) — dáng nhân vật hoàn toàn do effect đồng bộ sẵn có (xem khai báo
+  // motionRangeByChar) tự lo dựa theo timelineCurrentS, không cần gọi gì thêm ở đây. Pause = huỷ rAF, giữ
+  // nguyên playhead tại chỗ (y hệt pause video thật, không snap về dáng đứng mặc định).
   function handleToggleTimelinePlayback() {
     const next = !timelinePlaying;
     setTimelinePlaying(next);
-    characters.forEach((c) => {
-      if (c.rawScale) return;
-      const motionKey = activeMotionByChar[c.url] ?? null;
-      if (!motionKey) return;
-      stageRef.current?.setCharacterMotion(c.url, next ? motionKey : null);
-    });
-    // SỬA (phản hồi thật user, gửi ảnh 1 path đã vẽ + nhân vật đứng ở điểm đầu: "hãy làm chức năng di
-    // chuyển trên path") — cùng 1 nút Phát/Dừng giờ CŨNG cho mọi path đã gán đích tự đi (xem
-    // setPathPlaybackActive trong LocationPositionStage3D.tsx), không cần nút riêng — khớp đúng kỳ vọng
-    // "bấm Play thì mọi thứ trong cảnh chạy", đồng bộ với việc Phát/Dừng Motion ở trên.
-    stageRef.current?.setPathPlaybackActive(next);
+    // SỬA (phản hồi thật user: "có" — nối Path walk với playhead) — bỏ hẳn setPathPlaybackActive(next) ở
+    // đây: path giờ CŨNG do effect đồng bộ theo timelineCurrentS điều khiển (seekPathMotion), y hệt Motion
+    // — gọi thêm setPathPlaybackActive sẽ tạo ra 2 cơ chế chạy song song giành quyền điều khiển
+    // group.position mỗi khung hình (đã gặp đúng lỗi này với Motion trước đó, xem SỬA ngay trên).
+    if (next) {
+      timelineLastTsRef.current = performance.now();
+      timelinePlaybackIntervalRef.current = setInterval(() => {
+        const ts = performance.now();
+        const deltaS = (ts - (timelineLastTsRef.current ?? ts)) / 1000;
+        timelineLastTsRef.current = ts;
+        setTimelineCurrentS((prev) => {
+          const nextS = prev + deltaS;
+          return nextS > timelineEndSRef.current ? 0 : nextS;
+        });
+      }, 1000 / 30);
+    } else if (timelinePlaybackIntervalRef.current !== null) {
+      clearInterval(timelinePlaybackIntervalRef.current);
+      timelinePlaybackIntervalRef.current = null;
+    }
   }
 
   // SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: thanh prompt "Create a 3D scene from an uploaded
@@ -666,6 +728,7 @@ export default function ThreeDBuilderClient() {
             if (!motion) continue;
             stageRef.current?.setCharacterMotion(url, motion);
             setActiveMotionByChar((prev) => ({ ...prev, [url]: motion }));
+            setMotionRangeDefault(url);
           }
         }, 1200);
       }
@@ -739,36 +802,59 @@ export default function ThreeDBuilderClient() {
   }
 
   // SỬA (phản hồi thật user: "làm thêm nút gộp nhân vật... muốn gộp 2 nhân vật lại với nhau" — xác nhận
-  // qua AskUserQuestion: gộp = di chuyển/xoay CÙNG NHAU như 1 khối) — bấm tên 1 nhân vật KHÁC trong danh
-  // sách để gộp/tách: nhân vật đang chọn chưa có nhóm thì sinh groupId MỚI gán cho cả 2; đã có nhóm thì
+  // qua AskUserQuestion: gộp = di chuyển/xoay CÙNG NHAU như 1 khối) — bấm tên 1 nhân vật/camera KHÁC trong
+  // danh sách để gộp/tách: vật đang chọn chưa có nhóm thì sinh groupId MỚI gán cho cả 2; đã có nhóm thì
   // người mới bấm gia nhập ĐÚNG groupId đó; bấm lại đúng người đã CÙNG nhóm thì tách riêng người đó ra
   // (nếu nhóm chỉ còn lại đúng 1 người thì xoá luôn groupId của người đó — "nhóm 1 người" vô nghĩa).
-  function toggleGroupMember(otherUrl: string) {
-    if (!selectedChar) return;
-    const myGroupId = selectedChar.groupId;
-    const other = characters.find((c) => c.url === otherUrl);
-    if (!other) return;
-    if (myGroupId && other.groupId === myGroupId) {
-      setCharacters((prev) => {
-        const updated = prev.map((c) => (c.url === otherUrl ? { ...c, groupId: undefined } : c));
-        const remaining = updated.filter((c) => c.groupId === myGroupId);
-        return remaining.length === 1 ? updated.map((c) => (c.groupId === myGroupId ? { ...c, groupId: undefined } : c)) : updated;
-      });
+  // SỬA (phản hồi thật user: "nhóm gộp cho gộp cả camera" — trước đây hàm này chỉ thao tác trên
+  // selectedChar/characters state, giờ tổng quát hoá nhận thẳng 2 id (nhân vật HAY camera, dùng CHUNG 1
+  // namespace id — xem characterUrl/cameraList.id khắp file này) để gọi được từ CẢ panel nhân vật lẫn
+  // panel camera. groupId của nhân vật vẫn sống trong characters[] state (setCharacters như cũ); groupId
+  // của camera KHÔNG có mảng state đầy đủ ở đây nên phải set qua lệnh xuống stage (setCameraGroupId, xem
+  // applyGroupIdTo) — gọi CẢ 2 đường luôn, bên nào không khớp id thì tự no-op (cùng cách camera id vẫn
+  // được truyền qua onCharacterMove/onCharacterElevate ở LocationPositionStage3D.tsx mà không gây lỗi).
+  function getGroupIdOf(id: string): string | undefined {
+    return characters.find((c) => c.url === id)?.groupId ?? cameraList.find((c) => c.id === id)?.groupId ?? undefined;
+  }
+  function countGroupMembers(groupId: string): number {
+    const charCount = characters.filter((c) => c.groupId === groupId).length;
+    const camCount = cameraList.filter((c) => c.groupId === groupId).length;
+    return charCount + camCount;
+  }
+  function applyGroupIdTo(id: string, groupId: string | undefined) {
+    setCharacters((prev) => prev.map((c) => (c.url === id ? { ...c, groupId } : c)));
+    stageRef.current?.setCameraGroupId(id, groupId ?? null);
+  }
+  function toggleGroupMember(myId: string, otherId: string) {
+    const myGroupId = getGroupIdOf(myId);
+    const otherGroupId = getGroupIdOf(otherId);
+    if (myGroupId && otherGroupId === myGroupId) {
+      applyGroupIdTo(otherId, undefined);
+      if (countGroupMembers(myGroupId) - 1 === 1) {
+        // Nhóm chỉ còn lại đúng 1 người — xoá nốt groupId của người cuối, "nhóm 1 người" vô nghĩa.
+        const lastChar = characters.find((c) => c.groupId === myGroupId && c.url !== otherId);
+        const lastCam = cameraList.find((c) => c.groupId === myGroupId && c.id !== otherId);
+        if (lastChar) applyGroupIdTo(lastChar.url, undefined);
+        if (lastCam) applyGroupIdTo(lastCam.id, undefined);
+      }
       return;
     }
-    const groupId = myGroupId ?? `group-${selectedChar.url}-${Date.now()}`;
-    setCharacters((prev) => prev.map((c) => (c.url === selectedChar.url || c.url === otherUrl ? { ...c, groupId } : c)));
+    const groupId = myGroupId ?? `group-${myId}-${Date.now()}`;
+    applyGroupIdTo(myId, groupId);
+    applyGroupIdTo(otherId, groupId);
   }
-  // "Tách nhóm" — rời khỏi nhóm hiện tại của nhân vật đang chọn; nếu chỉ còn lại đúng 1 người thì xoá
-  // luôn groupId của người đó (cùng lý do ở toggleGroupMember).
-  function leaveGroup() {
-    if (!selectedChar?.groupId) return;
-    const gid = selectedChar.groupId;
-    setCharacters((prev) => {
-      const updated = prev.map((c) => (c.url === selectedChar.url ? { ...c, groupId: undefined } : c));
-      const remaining = updated.filter((c) => c.groupId === gid);
-      return remaining.length === 1 ? updated.map((c) => (c.groupId === gid ? { ...c, groupId: undefined } : c)) : updated;
-    });
+  // "Tách nhóm" — rời khỏi nhóm hiện tại của nhân vật/camera đang chọn; nếu chỉ còn lại đúng 1 thành viên
+  // thì xoá luôn groupId của thành viên đó (cùng lý do ở toggleGroupMember).
+  function leaveGroup(id: string) {
+    const gid = getGroupIdOf(id);
+    if (!gid) return;
+    applyGroupIdTo(id, undefined);
+    if (countGroupMembers(gid) - 1 === 1) {
+      const lastChar = characters.find((c) => c.groupId === gid && c.url !== id);
+      const lastCam = cameraList.find((c) => c.groupId === gid && c.id !== id);
+      if (lastChar) applyGroupIdTo(lastChar.url, undefined);
+      if (lastCam) applyGroupIdTo(lastCam.id, undefined);
+    }
   }
 
   function handleCharacterMove(url: string, pos: { x: number; y: number }) {
@@ -871,7 +957,7 @@ export default function ThreeDBuilderClient() {
 
   // SỬA (phản hồi thật user, panel camera đầy đủ) — 6 hàm dưới đây là callback báo ngược từ
   // LocationPositionStage3D (cùng pattern handleCharacterSelect/handleCharacterTransform ở trên).
-  function handleCamerasListChanged(cameras: { id: string; name: string }[]) {
+  function handleCamerasListChanged(cameras: { id: string; name: string; groupId?: string | null }[]) {
     setCameraList(cameras);
   }
   function handleCameraSelect(id: string | null) {
@@ -1265,7 +1351,156 @@ export default function ThreeDBuilderClient() {
     stageRef.current?.setCharacterMotion(selectedChar.url, null);
     setActiveMotionByChar((prev) => ({ ...prev, [selectedChar.url]: null }));
     setMotionParams(null);
+    clearMotionRange(selectedChar.url);
   };
+  // SỬA (phản hồi thật user, video mẫu topview.ai kéo-dãn cạnh phải khối Motion) — khởi tạo/xoá khoảng
+  // thời gian pill Motion chiếm trên timeline (xem motionRangeByChar) — tách riêng 2 hàm nhỏ để mọi chỗ
+  // gán/dừng động tác (onClick lưới Motions, batch spawn AI, "Dừng") đều gọi ĐÚNG 1 chỗ, không lặp lại.
+  function setMotionRangeDefault(url: string) {
+    setMotionRangeByChar((prev) => ({ ...prev, [url]: { start: 0, end: Math.min(8, timelineEndS) } }));
+  }
+  function clearMotionRange(url: string) {
+    setMotionRangeByChar((prev) => {
+      if (!(url in prev)) return prev;
+      const next = { ...prev };
+      delete next[url];
+      return next;
+    });
+  }
+  // SỬA (phản hồi thật user, video mẫu topview.ai: "bấm giữ cạnh phải khối Medium Run rồi kéo qua-lại") —
+  // kéo-dãn pill Motion của 1 nhân vật trên timeline, giống hệt kéo dãn clip trong Premiere/CapCut.
+  // gridEl = cột lưới thời gian (data-timeline-grid, xem JSX bên dưới) — đo width THẬT của nó lúc BẮT ĐẦU
+  // kéo để quy đổi px chuột di chuyển -> giây (totalSAtDragStart cố định suốt lượt kéo, tránh trường hợp
+  // hiếm gõ lại ô "End" đúng lúc đang kéo làm lệch tỉ lệ giữa chừng). Tối thiểu 0.2s để pill không co về 0.
+  // SỬA (lỗi thật phát hiện qua video user gửi: "kéo cho ngắn lại bị tụt lại nhanh không chỉnh được" —
+  // RANH GIỚI THẬT: lần kéo ĐẦU TIÊN (từ mặc định end=8, start=0) tình cờ chạy đúng vì mọi phép tính vô
+  // tình trùng khớp, nhưng lần kéo THỨ 2 trở đi (vd đã kéo dài ra 15s trước đó) bấm lại tay cầm thì pill
+  // LẬP TỨC co về mức tối thiểu 0.2s ngay cả khi CHƯA kéo chuột đi đâu — root cause: công thức cũ
+  // `nextEnd = startS + deltaS` lấy `startS` (LUÔN LÀ 0) làm GỐC để cộng deltaS, thay vì lấy ĐÚNG giá trị
+  // `end` HIỆN TẠI của pill lúc bắt đầu kéo — nên mỗi lần bắt đầu kéo MỚI (deltaS=0 lúc vừa bấm chuột),
+  // nextEnd luôn bị tính lại THÀNH 0+0=0 rồi kẹp sàn thành 0.2, bất kể pill đang dài bao nhiêu. Fix: nhận
+  // thêm currentEndS (= r.motionEnd THẬT tại thời điểm bấm, không phải suy từ startS) làm GỐC cộng deltaS.
+  // SỬA (phản hồi thật user, gửi ảnh: "path walk chưa điều chỉnh được" — pill "Path walk" ở hàng Path
+  // cũng cần kéo-dãn/kéo-dời được y hệt pill Motion) — tổng quát hoá nhận thêm `setRangeByChar` làm tham
+  // số thay vì gọi thẳng setMotionRangeByChar, để dùng CHUNG được cho cả motionRangeByChar (hàng Motion)
+  // lẫn pathRangeByChar (hàng Path) — 2 state map ĐỘC LẬP vì 1 nhân vật có thể vừa có Motion vừa có Path
+  // cùng lúc, mỗi cái cần khoảng thời gian riêng, không dùng chung 1 map được.
+  function beginMotionResize(
+    e: React.PointerEvent,
+    charUrl: string,
+    startS: number,
+    currentEndS: number,
+    setRangeByChar: React.Dispatch<React.SetStateAction<Record<string, { start: number; end: number }>>>
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const gridEl = (e.currentTarget as HTMLElement).closest<HTMLElement>("[data-timeline-grid]");
+    if (!gridEl) return;
+    const gridWidthPx = gridEl.getBoundingClientRect().width;
+    const totalSAtDragStart = timelineEndS;
+    const startClientX = e.clientX;
+    function onMove(ev: PointerEvent) {
+      const deltaS = ((ev.clientX - startClientX) / gridWidthPx) * totalSAtDragStart;
+      const nextEnd = Math.min(totalSAtDragStart, Math.max(startS + 0.2, currentEndS + deltaS));
+      setRangeByChar((prev) => ({ ...prev, [charUrl]: { start: startS, end: nextEnd } }));
+    }
+    function onUp() {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+  // SỬA (phản hồi thật user, video mẫu topview.ai: "cả thanh này có thể di chuyển được" — bấm giữ NGAY
+  // THÂN pill "Medium Run" (không phải cạnh phải) rồi kéo qua-lại để DỜI cả khối (start + end cùng dịch
+  // CHUNG 1 lượng, giữ nguyên độ dài) — khác hẳn beginMotionResize (chỉ đổi end, đổi độ dài) — giống hệt
+  // cách kéo dời 1 clip nguyên khối trong Premiere/CapCut. Kẹp 2 đầu: startS không được âm (0) VÀ endS
+  // không được vượt totalSAtDragStart — nếu 1 trong 2 đầu chạm biên thì CẢ KHỐI dừng lại tại biên đó (giữ
+  // đúng độ dài durationS, không co giãn khi bị kẹp biên).
+  function beginMotionMove(
+    e: React.PointerEvent,
+    charUrl: string,
+    currentStartS: number,
+    currentEndS: number,
+    setRangeByChar: React.Dispatch<React.SetStateAction<Record<string, { start: number; end: number }>>>
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const gridEl = (e.currentTarget as HTMLElement).closest<HTMLElement>("[data-timeline-grid]");
+    if (!gridEl) return;
+    const gridWidthPx = gridEl.getBoundingClientRect().width;
+    const totalSAtDragStart = timelineEndS;
+    const durationS = currentEndS - currentStartS;
+    const startClientX = e.clientX;
+    function onMove(ev: PointerEvent) {
+      const deltaS = ((ev.clientX - startClientX) / gridWidthPx) * totalSAtDragStart;
+      const nextStart = Math.min(totalSAtDragStart - durationS, Math.max(0, currentStartS + deltaS));
+      setRangeByChar((prev) => ({ ...prev, [charUrl]: { start: nextStart, end: nextStart + durationS } }));
+    }
+    function onUp() {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+  // SỬA (phản hồi thật user, video mẫu topview.ai: "khi thanh trượt thời gian trượt qua thời gian chuyển
+  // động nhân vật phải dừng" — kéo/bấm vào thước giây để scrub playhead) — quy đổi vị trí con trỏ chuột
+  // (clientX) trên thước/lưới timeline thành mốc giây, kẹp trong [0, timelineEndS] — dùng chung cho cả
+  // bấm 1 phát (onPointerDown) lẫn kéo rê liên tục (onMove trong handleRulerPointerDown).
+  function scrubTimelineTo(clientX: number, gridEl: HTMLElement) {
+    const rect = gridEl.getBoundingClientRect();
+    const frac = rect.width > 0 ? (clientX - rect.left) / rect.width : 0;
+    setTimelineCurrentS(Math.max(0, Math.min(timelineEndS, frac * timelineEndS)));
+  }
+  function handleRulerPointerDown(e: React.PointerEvent) {
+    // SỬA — hàm này được gắn onPointerDown trực tiếp ở CẢ 2 nơi (thước giây data-timeline-ruler VÀ lưới
+    // track data-timeline-grid, 2 cột rộng BẰNG NHAU cùng 1 hàng flex) nên e.currentTarget LUÔN đã đúng là
+    // element cần đo width, không cần closest() tìm thêm.
+    const gridEl = e.currentTarget as HTMLElement;
+    scrubTimelineTo(e.clientX, gridEl);
+    function onMove(ev: PointerEvent) {
+      scrubTimelineTo(ev.clientX, gridEl);
+    }
+    function onUp() {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+  // SỬA (cùng lý do trên) — mỗi khi playhead (timelineCurrentS) hoặc khoảng gán động tác thay đổi, đồng bộ
+  // LẠI dáng THẬT của từng nhân vật đang có động tác: còn trong khoảng [start,end] của pill Motion thì ghim
+  // đúng dáng tại mốc giây đó (seekCharacterMotion, trừ offset start trước khi gửi xuống); ra khỏi khoảng
+  // thì gọi lại CHÍNH "Dừng" đã có sẵn (setCharacterMotion(url, null) — đã proven "về dáng đứng mặc định")
+  // để dừng hẳn, KHÔNG xoá activeMotionByChar/motionRangeByChar ở cha (chỉ dừng hình ảnh trong khung 3D) —
+  // scrub lại vào trong khoảng sẽ tự gọi lại setCharacterMotion(url, clip) để phát lại từ đầu bình thường.
+  useEffect(() => {
+    for (const c of characters) {
+      const motionKey = activeMotionByChar[c.url];
+      if (!motionKey) continue;
+      const range = motionRangeByChar[c.url];
+      if (!range) continue;
+      if (timelineCurrentS >= range.start && timelineCurrentS <= range.end) {
+        stageRef.current?.setCharacterMotion(c.url, motionKey);
+        stageRef.current?.seekCharacterMotion(c.url, timelineCurrentS - range.start);
+      } else {
+        stageRef.current?.setCharacterMotion(c.url, null);
+      }
+    }
+    // SỬA (phản hồi thật user: "có" — nối tiếp pill "Path walk" với playhead, y hệt Motion) — mỗi path ĐÃ
+    // gán đích (pathList[].targetUrl) ghim vị trí nhân vật/camera đó dọc theo path tại ĐÚNG phân số thời
+    // gian trong khoảng [start,end] của pill (seekPathMotion tự quy đổi thời gian -> khoảng cách dọc path);
+    // ra khỏi khoảng thì ĐỨNG YÊN tại đầu/cuối path (không có "dáng mặc định" như Motion — path không có
+    // khái niệm bind pose, nên seekPathMotion tự kẹp t trong [0,1] chứ không gọi gì thêm để "dừng").
+    for (const p of pathList) {
+      if (!p.targetUrl) continue;
+      const range = pathRangeByChar[p.targetUrl] ?? { start: 0, end: Math.min(8, timelineEndS) };
+      const durationS = range.end - range.start;
+      stageRef.current?.seekPathMotion(p.targetUrl, timelineCurrentS - range.start, durationS);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timelineCurrentS, motionRangeByChar, activeMotionByChar, characters, pathList, pathRangeByChar]);
   // SỬA (phản hồi thật user: "nhấp vào nhân vật, góc trên-trái khung 3D hiện nút Motions, bấm vào đó nó
   // sáng lên, xong bấm lại để hoàn thành thì mờ đi" — nút BẬT/TẮT giờ nổi NGAY trong khung 3D (xem
   // LocationPositionStage3D.tsx, tự quản lý bên trong đó), không còn nút riêng trong panel này nữa — chỉ
@@ -1384,6 +1619,7 @@ export default function ThreeDBuilderClient() {
                   stageRef.current?.setCharacterMotion(selectedChar.url, name);
                   setActiveMotionByChar((prev) => ({ ...prev, [selectedChar.url]: name }));
                   setMotionParams(null);
+                  setMotionRangeDefault(selectedChar.url);
                 }}
                 className={`flex flex-col items-center gap-1.5 overflow-hidden rounded-lg border-2 p-2 ${
                   activeMotion === name ? "border-fuchsia-500 bg-fuchsia-500/10" : "border-zinc-700 bg-zinc-900 hover:border-fuchsia-500"
@@ -1845,8 +2081,13 @@ export default function ThreeDBuilderClient() {
       </div>
     );
 
+  // SỬA (phản hồi thật user: "gộp nhân vật" giờ cho gộp CẢ camera) — groupMates giờ gộp tên từ CẢ 2 nguồn
+  // (characters + cameraList) khớp cùng groupId, không chỉ lọc characters như trước.
   const groupMates = selectedChar?.groupId
-    ? characters.filter((c) => c.groupId === selectedChar.groupId && c.url !== selectedChar.url)
+    ? [
+        ...characters.filter((c) => c.groupId === selectedChar.groupId && c.url !== selectedChar.url).map((c) => ({ id: c.url, name: c.name })),
+        ...cameraList.filter((c) => c.groupId === selectedChar.groupId).map((c) => ({ id: c.id, name: c.name })),
+      ]
     : [];
   const characterPanelBody = selectedChar ? (
     <>
@@ -1891,37 +2132,41 @@ export default function ThreeDBuilderClient() {
           <p className="text-xs text-zinc-300">
             Đang gộp với: <span className="font-medium text-zinc-100">{groupMates.map((c) => c.name).join(", ")}</span>
           </p>
-          <button type="button" onClick={leaveGroup} className="shrink-0 text-xs text-zinc-500 hover:text-red-400">
+          <button type="button" onClick={() => leaveGroup(selectedChar.url)} className="shrink-0 text-xs text-zinc-500 hover:text-red-400">
             Tách nhóm
           </button>
         </div>
       )}
       <div className="mb-4">
         <p className="mb-1.5 text-[11px] text-zinc-500">
-          Gộp nhân vật — chọn thêm người để di chuyển/xoay cùng nhau như 1 khối.
+          Gộp nhân vật/camera — chọn thêm để di chuyển/xoay cùng nhau như 1 khối.
         </p>
-        {characters.filter((c) => c.url !== selectedChar.url).length === 0 ? (
-          <p className="text-xs text-zinc-600">Cần thêm ít nhất 1 nhân vật khác trong cảnh.</p>
+        {/* SỬA (phản hồi thật user: "gộp nhân vật" giờ cho gộp CẢ camera) — danh sách chip giờ gồm CẢ
+            characters khác lẫn cameraList (characterUrl/cameraList.id dùng CHUNG 1 namespace id, xem
+            toggleGroupMember mới) — không còn chỉ giới hạn trong characters như trước. */}
+        {characters.filter((c) => c.url !== selectedChar.url).length === 0 && cameraList.length === 0 ? (
+          <p className="text-xs text-zinc-600">Cần thêm ít nhất 1 nhân vật/camera khác trong cảnh.</p>
         ) : (
           <div className="flex flex-wrap gap-1.5">
-            {characters
-              .filter((c) => c.url !== selectedChar.url)
-              .map((c) => {
-                const inSameGroup = !!selectedChar.groupId && c.groupId === selectedChar.groupId;
-                return (
-                  <button
-                    key={c.url}
-                    type="button"
-                    onClick={() => toggleGroupMember(c.url)}
-                    className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
-                      inSameGroup ? "bg-fuchsia-500 text-white" : "border border-zinc-600 text-zinc-300 hover:border-fuchsia-500"
-                    }`}
-                  >
-                    {inSameGroup ? "✓ " : ""}
-                    {c.name}
-                  </button>
-                );
-              })}
+            {[
+              ...characters.filter((c) => c.url !== selectedChar.url).map((c) => ({ id: c.url, name: c.name, groupId: c.groupId })),
+              ...cameraList.map((c) => ({ id: c.id, name: c.name, groupId: c.groupId ?? undefined })),
+            ].map((c) => {
+              const inSameGroup = !!selectedChar.groupId && c.groupId === selectedChar.groupId;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => toggleGroupMember(selectedChar.url, c.id)}
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                    inSameGroup ? "bg-fuchsia-500 text-white" : "border border-zinc-600 text-zinc-300 hover:border-fuchsia-500"
+                  }`}
+                >
+                  {inSameGroup ? "✓ " : ""}
+                  {c.name}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -2289,6 +2534,70 @@ export default function ThreeDBuilderClient() {
           </button>
         )}
       </div>
+
+      {/* SỬA (phản hồi thật user: "gộp nhân vật" giờ cho gộp CẢ camera — hỏi "hiện tại mình chỉ cho gộp
+          nhân vật với nhân vật đúng không", xác nhận muốn mở rộng) — panel camera giờ có khối "Gộp" y hệt
+          panel nhân vật (xem khối tương ứng ở characterPanelBody), cho chọn thêm nhân vật/camera khác để
+          di chuyển/xoay cùng nhau như 1 khối — cùng hàm toggleGroupMember/leaveGroup tổng quát, cùng
+          groupId namespace. */}
+      {selectedCameraTransform &&
+        (() => {
+          const myGroupId = selectedCameraInfo.groupId ?? undefined;
+          const camMates = myGroupId
+            ? [
+                ...characters.filter((c) => c.groupId === myGroupId).map((c) => ({ id: c.url, name: c.name })),
+                ...cameraList.filter((c) => c.groupId === myGroupId && c.id !== selectedCameraInfo.id).map((c) => ({ id: c.id, name: c.name })),
+              ]
+            : [];
+          return (
+            <>
+              {camMates.length > 0 && (
+                <div className="mb-3 flex items-start justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/60 px-2.5 py-2">
+                  <p className="text-xs text-zinc-300">
+                    Đang gộp với: <span className="font-medium text-zinc-100">{camMates.map((c) => c.name).join(", ")}</span>
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => leaveGroup(selectedCameraInfo.id)}
+                    className="shrink-0 text-xs text-zinc-500 hover:text-red-400"
+                  >
+                    Tách nhóm
+                  </button>
+                </div>
+              )}
+              <div className="mb-4">
+                <p className="mb-1.5 text-[11px] text-zinc-500">
+                  Gộp nhân vật/camera — chọn thêm để di chuyển/xoay cùng nhau như 1 khối.
+                </p>
+                {characters.length === 0 && cameraList.filter((c) => c.id !== selectedCameraInfo.id).length === 0 ? (
+                  <p className="text-xs text-zinc-600">Cần thêm ít nhất 1 nhân vật/camera khác trong cảnh.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      ...characters.map((c) => ({ id: c.url, name: c.name, groupId: c.groupId })),
+                      ...cameraList.filter((c) => c.id !== selectedCameraInfo.id).map((c) => ({ id: c.id, name: c.name, groupId: c.groupId ?? undefined })),
+                    ].map((c) => {
+                      const inSameGroup = !!myGroupId && c.groupId === myGroupId;
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => toggleGroupMember(selectedCameraInfo.id, c.id)}
+                          className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                            inSameGroup ? "bg-fuchsia-500 text-white" : "border border-zinc-600 text-zinc-300 hover:border-fuchsia-500"
+                          }`}
+                        >
+                          {inSameGroup ? "✓ " : ""}
+                          {c.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </>
+          );
+        })()}
 
       <section className="mb-4">
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Transform</h3>
@@ -2890,7 +3199,9 @@ export default function ThreeDBuilderClient() {
                               checkbox này, không chỉ ẩn, vì đang là UI minh hoạ chưa có logic thật phía
                               sau (xem AskUserQuestion đã xác nhận: chỉ làm giao diện timeline). */}
                           <span className="ml-2 text-zinc-500">Current frame</span>
-                          <span className="rounded bg-zinc-800 px-2 py-0.5">0</span>
+                          {/* SỬA (phản hồi thật user, video mẫu topview.ai: kéo thước giây) — số này giờ
+                              đọc THẬT từ timelineCurrentS * 30fps (trước đây hardcode "0"). */}
+                          <span className="rounded bg-zinc-800 px-2 py-0.5">{Math.round(timelineCurrentS * 30)}</span>
                           {/* SỬA (phản hồi thật user, gửi ảnh khoanh: "chuyển các nút này lên cùng dòng
                               Scene") — gộp hàng Frame rate/Zoom/Start/End vào chung 1 hàng với Scene ở
                               trên, không còn là hàng riêng bên dưới nữa. */}
@@ -2902,7 +3213,27 @@ export default function ThreeDBuilderClient() {
                           <span className="ml-auto text-zinc-500">Start</span>
                           <span className="rounded bg-zinc-800 px-2 py-0.5">0.0s</span>
                           <span className="text-zinc-500">End</span>
-                          <span className="rounded bg-zinc-800 px-2 py-0.5">30.0s</span>
+                          {/* SỬA (phản hồi thật user, gửi video mẫu topview.ai gõ số vào ô End — 10, 3, 30
+                              — thấy thước giây kéo dài/ngắn lại ngay) — ô NÀY giờ là input số thật (trước
+                              đây <span> tĩnh "30.0s"), điều khiển timelineEndS -> TOTAL_S của IIFE dựng
+                              thước/lưới bên dưới. onBlur mới commit (gõ dở không bị ép làm tròn/validate
+                              giữa chừng), Enter = commit luôn + blur; tối thiểu 1s để tránh chia 0 ở pctOf. */}
+                          <input
+                            type="number"
+                            min={1}
+                            step={1}
+                            defaultValue={timelineEndS}
+                            key={timelineEndS}
+                            onBlur={(e) => {
+                              const v = Math.max(1, Math.round(Number(e.target.value) || timelineEndS));
+                              setTimelineEndS(v);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                            }}
+                            className="w-12 rounded bg-zinc-800 px-1.5 py-0.5 text-right text-xs text-zinc-200 focus:outline-none focus:ring-1 focus:ring-fuchsia-500"
+                          />
+                          <span className="text-zinc-500">s</span>
                         </div>
                         {/* SỬA (phản hồi thật user, gửi lại đúng ảnh mẫu topview.ai, khoanh đỏ: "thay vào
                             đó là cái này làm như thế này") — đổi hẳn sang bố cục 2 CỘT khớp đúng ảnh mẫu:
@@ -2913,16 +3244,28 @@ export default function ThreeDBuilderClient() {
                             (demo 4s/6s/2s..10s), chưa gắn với dữ liệu animation thật nào. TOTAL_S/pctOf là
                             2 hằng số/hàm dùng chung cho cả thước lẫn lưới, đảm bảo luôn khớp % tuyệt đối. */}
                         {(() => {
-                          const TOTAL_S = 30;
+                          // SỬA (phản hồi thật user: làm ô "End" thành input thật) — TOTAL_S giờ đọc từ
+                          // timelineEndS (state) thay vì hằng số 30 cố định — gõ số vào ô End phía trên sẽ
+                          // vẽ lại thước giây + mọi % vị trí pill/keyframe trong lưới này ngay.
+                          const TOTAL_S = timelineEndS;
                           const pctOf = (s: number) => `${(s / TOTAL_S) * 100}%`;
-                          const tracks: { id: string; name: string; rows: { label: string; keyframeAt?: number; motionLabel?: string; motionStart?: number; motionEnd?: number }[] }[] =
-                            [
+                          // SỬA (phản hồi thật user, video mẫu topview.ai: "kéo cạnh phải khối Medium Run
+                          // để kéo dài/rút ngắn") — thêm `resizeCharUrl` vào kiểu row Motion (CHỈ hàng này
+                          // mới kéo-dãn được, Path/Transform giữ nguyên minh hoạ tĩnh như cũ) để chỗ render
+                          // bên dưới biết gọi beginMotionResize(charUrl) khi bấm tay cầm ở cạnh phải pill.
+                          const tracks: {
+                            id: string;
+                            name: string;
+                            rows: { label: string; keyframeAt?: number; motionLabel?: string; motionStart?: number; motionEnd?: number; resizeCharUrl?: string }[];
+                          }[] = [
                               ...cameraList.map((cam) => ({ id: cam.id, name: cam.name, rows: [{ label: "Transform", keyframeAt: 4 }] })),
                               ...characters.map((c) => {
                                 const motionKey = activeMotionByChar[c.url] ?? null;
                                 const motionLabel = motionKey ? MOTION_LABELS[motionKey] ?? motionKey : undefined;
+                                const range = motionRangeByChar[c.url] ?? { start: 0, end: Math.min(8, TOTAL_S) };
                                 const rows = [];
-                                if (!c.rawScale) rows.push({ label: "Motion", motionLabel, motionStart: 2, motionEnd: 10 });
+                                if (!c.rawScale)
+                                  rows.push({ label: "Motion", motionLabel, motionStart: range.start, motionEnd: range.end, resizeCharUrl: motionLabel ? c.url : undefined });
                                 // SỬA (phản hồi thật user, gửi ảnh mẫu topview.ai: "khi đã chọn nhân vật vào
                                 // path thì xuất hiện ô path") — thêm hàng "Path" riêng (giống hàng Motion,
                                 // cùng cơ chế pill motionLabel/motionStart/motionEnd có sẵn) CHỈ khi nhân
@@ -2931,7 +3274,21 @@ export default function ThreeDBuilderClient() {
                                 // trí/độ dài pill "Path walk" là minh hoạ tĩnh (chưa có tiến trình đi dọc
                                 // path thật theo thời gian timeline để vẽ chính xác).
                                 const hasPath = pathList.some((p) => p.targetUrl === c.url);
-                                if (hasPath) rows.push({ label: "Path", motionLabel: "Path walk", motionStart: 0, motionEnd: 8 });
+                                // SỬA (phản hồi thật user, gửi ảnh: "path walk chưa điều chỉnh được") — bỏ
+                                // hẳn motionStart/motionEnd TĨNH (0,8) — giờ đọc thật từ pathRangeByChar
+                                // (mặc định {0, min(8,TOTAL_S)} y hệt Motion) + resizeCharUrl để pill
+                                // "Path walk" kéo-dãn/kéo-dời được qua beginMotionResize/beginMotionMove
+                                // (xem chỗ render bên dưới phân biệt setter theo r.label === "Path").
+                                if (hasPath) {
+                                  const pathRange = pathRangeByChar[c.url] ?? { start: 0, end: Math.min(8, TOTAL_S) };
+                                  rows.push({
+                                    label: "Path",
+                                    motionLabel: "Path walk",
+                                    motionStart: pathRange.start,
+                                    motionEnd: pathRange.end,
+                                    resizeCharUrl: c.url,
+                                  });
+                                }
                                 rows.push({ label: "Transform", keyframeAt: 6 });
                                 return { id: c.url, name: c.name, rows };
                               }),
@@ -2963,9 +3320,16 @@ export default function ThreeDBuilderClient() {
                             <div className="relative text-xs">
                               <div className="flex">
                                 <div className="h-7 w-28 shrink-0" />
-                                <div className="min-w-0 flex-1 border-l border-zinc-800">
-                                  {/* Thước thời gian — vạch giây tĩnh (0s..30s, bước 2s), cùng % với lưới bên dưới. */}
-                                  <div className="flex h-7 items-end border-b border-zinc-800 text-[10px] text-zinc-600">
+                                <div data-timeline-ruler className="min-w-0 flex-1 border-l border-zinc-800">
+                                  {/* SỬA (phản hồi thật user, video mẫu topview.ai: "khi thanh trượt thời
+                                      gian trượt qua thời gian chuyển động nhân vật phải dừng" — bấm/kéo vào
+                                      thước giây để scrub playhead) — thước giây giờ bấm/kéo được
+                                      (onPointerDown = handleRulerPointerDown, cursor-pointer báo hiệu bấm
+                                      được), không còn thuần minh hoạ tĩnh như trước. */}
+                                  <div
+                                    onPointerDown={handleRulerPointerDown}
+                                    className="flex h-7 cursor-pointer items-end border-b border-zinc-800 text-[10px] text-zinc-600"
+                                  >
                                     {Array.from({ length: TOTAL_S / 2 + 1 }, (_, i) => i * 2).map((s) => (
                                       <span key={s} className="flex-1 border-l border-zinc-800 pl-1">
                                         {s}s
@@ -2991,9 +3355,18 @@ export default function ThreeDBuilderClient() {
                                     </div>
                                   ))}
                                 </div>
-                                <div className="relative min-w-0 flex-1 border-l border-zinc-800">
-                                  {/* Playhead minh hoạ — kéo dài suốt chiều cao toàn bộ track bên dưới. */}
-                                  <div className="pointer-events-none absolute inset-y-0 z-10 w-px bg-fuchsia-500" style={{ left: pctOf(9.28) }} />
+                                <div
+                                  data-timeline-grid
+                                  onPointerDown={handleRulerPointerDown}
+                                  className="relative min-w-0 flex-1 cursor-pointer border-l border-zinc-800"
+                                >
+                                  {/* SỬA (phản hồi thật user, video mẫu topview.ai) — playhead giờ bám
+                                      ĐÚNG vị trí timelineCurrentS thật (trước đây minh hoạ tĩnh ở 9.28s cố
+                                      định) — kéo dài suốt chiều cao toàn bộ track bên dưới. */}
+                                  <div
+                                    className="pointer-events-none absolute inset-y-0 z-10 w-px bg-fuchsia-500"
+                                    style={{ left: pctOf(timelineCurrentS) }}
+                                  />
                                   {tracks.map((t) => (
                                     <div key={t.id}>
                                       <div className="border-b border-zinc-900" style={{ height: `${NAME_ROW_H}px` }} />
@@ -3007,10 +3380,43 @@ export default function ThreeDBuilderClient() {
                                           )}
                                           {r.motionLabel && r.motionStart !== undefined && r.motionEnd !== undefined && (
                                             <div
-                                              className="absolute top-1/2 -translate-y-1/2 truncate rounded bg-fuchsia-600/30 px-1.5 py-0.5 text-[10px] text-fuchsia-300"
+                                              onPointerDown={(e) =>
+                                                r.resizeCharUrl &&
+                                                beginMotionMove(
+                                                  e,
+                                                  r.resizeCharUrl,
+                                                  r.motionStart!,
+                                                  r.motionEnd!,
+                                                  r.label === "Path" ? setPathRangeByChar : setMotionRangeByChar
+                                                )
+                                              }
+                                              className={`group absolute top-1/2 -translate-y-1/2 truncate rounded bg-fuchsia-600/30 px-1.5 py-0.5 text-[10px] text-fuchsia-300 ${
+                                                r.resizeCharUrl ? "cursor-grab active:cursor-grabbing" : ""
+                                              }`}
                                               style={{ left: pctOf(r.motionStart), width: pctOf(r.motionEnd - r.motionStart) }}
                                             >
                                               {r.motionLabel}
+                                              {/* SỬA (phản hồi thật user, video mẫu topview.ai: "bấm giữ
+                                                  cạnh phải khối Medium Run rồi kéo qua-lại để kéo dài/rút
+                                                  ngắn thời lượng" — giống hệt Premiere/CapCut) — tay cầm
+                                                  RIÊNG ở mép phải pill, cursor ew-resize, chỉ hiện rõ khi
+                                                  hover pill (group-hover) để không rối mắt lúc bình thường.
+                                                  CHỈ render khi pill này có resizeCharUrl (Motion thật của
+                                                  1 nhân vật đang chạy — Path/pill minh hoạ khác không có). */}
+                                              {r.resizeCharUrl && (
+                                                <div
+                                                  onPointerDown={(e) =>
+                                                    beginMotionResize(
+                                                      e,
+                                                      r.resizeCharUrl!,
+                                                      r.motionStart!,
+                                                      r.motionEnd!,
+                                                      r.label === "Path" ? setPathRangeByChar : setMotionRangeByChar
+                                                    )
+                                                  }
+                                                  className="absolute inset-y-0 right-0 w-1.5 cursor-ew-resize rounded-r bg-fuchsia-300/0 group-hover:bg-fuchsia-300/60 hover:!bg-fuchsia-200"
+                                                />
+                                              )}
                                             </div>
                                           )}
                                         </div>

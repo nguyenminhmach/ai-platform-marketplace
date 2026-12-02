@@ -323,7 +323,7 @@ type Props = {
   // Transform Position/Rotation nhập số, Lens Focal length/Aspect ratio, nút "Control camera", Look-at) —
   // báo ngược DANH SÁCH đầy đủ camera đang có (id + tên) mỗi khi đổi (thêm/xoá/đổi tên) để panel bên phải
   // dựng dropdown chọn camera.
-  onCamerasListChanged?: (cameras: { id: string; name: string }[]) => void;
+  onCamerasListChanged?: (cameras: { id: string; name: string; groupId?: string | null }[]) => void;
   // Báo ngược khi khách CHỌN/BỎ CHỌN 1 camera (tách riêng khỏi onCharacterSelect — camera không dùng
   // chung panel nhân vật) — để cha biết hiện panel Transform/Lens của đúng camera nào.
   onCameraSelect?: (id: string | null) => void;
@@ -544,6 +544,11 @@ export type LocationPositionStage3DHandle = {
   // "Select from viewport" của panel Look-at — bấm nút này rồi bấm TRÚNG 1 nhân vật/camera khác trong
   // khung 3D để chọn làm đích Look-at, cùng pattern enterPathTargetPickMode.
   enterCameraLookAtTargetPickMode: (cameraId: string) => void;
+  // SỬA (phản hồi thật user: "gộp nhân vật" giờ cho gộp CẢ camera) — gán/xoá groupId của 1 camera (camera
+  // không có mảng state riêng ở cha như characters[].groupId nên set THẲNG qua đây — xem setCameraGroupId).
+  // null = tách khỏi mọi nhóm. Cha (ThreeDBuilderClient.tsx) gọi hàm này cho vế camera của mọi cặp gộp/tách,
+  // song song với setCharacters(...) cho vế nhân vật (nếu có) — xem toggleGroupMember/leaveGroup mới.
+  setCameraGroupId: (id: string, groupId: string | null) => void;
   // "Control camera" — khi đang "Enter camera view", bật cái này cho phép kéo chuột/lăn chuột xoay/zoom
   // TRỰC TIẾP camera đang xem (mặc định bị khoá hẳn orbit tự do trong lúc xem qua camera — xem updateCamera).
   setControlCameraActive: (active: boolean) => void;
@@ -566,6 +571,10 @@ export type LocationPositionStage3DHandle = {
   getCharacterMotionNames: (characterUrl: string) => string[];
   // Model của nhân vật này có bản Mirror đi kèm không — panel "Motions" dùng để ẩn/hiện toggle Mirror.
   getCharacterMirrorAvailable: (characterUrl: string) => boolean;
+  // SỬA (phản hồi thật user: kéo thanh trượt thời gian, nhân vật phải dừng khi ra khỏi khoảng động tác) —
+  // ghim action đang chạy của nhân vật vào đúng mốc giây timeInClipS (tính từ lúc clip bắt đầu), dùng khi
+  // scrub playhead trên timeline — xem seekCharacterMotion.
+  seekCharacterMotion: (characterUrl: string, timeInClipS: number) => void;
   // SỬA (phản hồi thật user: panel "Apply to" kiểu topview.ai — "hãy làm 2 cái này") — gán nhân vật ĐÍCH
   // cho path đang chọn theo ĐÚNG url (từ dropdown "Select target" bên panel phải) — null = bỏ gán. Lúc
   // Save, path sẽ ưu tiên áp dụng cho đích này (nếu có) thay vì nhân vật đang gắn gizmo lúc đó (xem
@@ -610,6 +619,9 @@ export type LocationPositionStage3DHandle = {
   // MỌI path đã gán đích (targetUrl) — gọi từ nút Play animation/Timeline ở ThreeDBuilderClient, xem ghi
   // chú đầy đủ ở setPathPlaybackActive.
   setPathPlaybackActive: (play: boolean) => void;
+  // SỬA (phản hồi thật user: nối pill "Path walk" với playhead timeline) — ghim vị trí nhân vật/camera dọc
+  // path tại ĐÚNG phân số timeInRangeS/durationS — xem seekPathMotion.
+  seekPathMotion: (characterUrl: string, timeInRangeS: number, durationS: number) => void;
   // SỬA (phản hồi thật user: "kéo tay nhân vật tới 1 toạ độ, cánh tay tự uốn theo, lưu lại đặt tên, gọi
   // lại bằng tên") — bật/tắt chế độ "chỉnh dáng tay" cho ĐÚNG 1 nhân vật (hiện/ẩn 2 quả cầu tay cầm IK
   // trái/phải ngay trong khung 3D) — tự dừng hẳn animation clip đang phát (nếu có) khi bật, vì mixer sẽ
@@ -2376,20 +2388,26 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
         const dx = group.position.x - prev.x;
         const dz = group.position.z - prev.z;
         const dy = group.position.y - prev.y;
-        const myGroupId = charactersRef.current.find((c) => c.url === url)?.groupId;
+        // SỬA (phản hồi thật user: "gộp nhân vật" giờ cho gộp CẢ camera) — myGroupId/thành viên cùng nhóm
+        // giờ đọc qua getGroupId/getGroupMemberIds (gộp cả characters[].groupId lẫn camera userData.groupId,
+        // xem 2 hàm này cạnh findCameraGroup) thay vì CHỈ lọc charactersRef.current như trước.
+        const myGroupId = getGroupId(url);
         if (myGroupId && (dx !== 0 || dz !== 0 || dy !== 0)) {
-          for (const other of charactersRef.current) {
-            if (other.url === url || other.groupId !== myGroupId) continue;
-            const og = findCharacterGroupByUrl(other.url);
+          for (const otherId of getGroupMemberIds(myGroupId, url)) {
+            const og = findCharacterGroupByUrl(otherId) ?? findCameraGroup(otherId);
             if (!og) continue;
             og.position.x += dx;
             og.position.z += dz;
             og.position.y += dy;
-            onCharacterElevate?.(other.url, og.position.y);
+            // onCharacterElevate/onCharacterMove no-op an toàn nếu otherId là camera (cha chỉ setCharacters
+            // theo url khớp, không khớp thì giữ nguyên mảng — cùng cách camera id vẫn được truyền qua các
+            // callback này ở chỗ khác trong file) — không cần tách nhánh riêng cho camera: vị trí thật đã
+            // cập nhật trực tiếp trên og.position (= nguồn sự thật duy nhất của camera, không qua state cha).
+            onCharacterElevate?.(otherId, og.position.y);
             const ox = Math.min(1, Math.max(0, og.position.x / 5 + 0.5));
             const odepth = Math.min(5, Math.max(0, -og.position.z));
             const oy = depthToY2DResolved(odepth, groundCalibRef.current, horizonYRef.current, 5);
-            onCharacterMove(other.url, { x: ox, y: oy });
+            onCharacterMove(otherId, { x: ox, y: oy });
           }
         }
       }
@@ -4318,6 +4336,46 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       startPathAnimation(path.id, group, path.targetUrl, curvePoints);
     });
   }
+  // SỬA (phản hồi thật user: "có" — nối pill "Path walk" trên timeline với playhead, y hệt seekCharacterMotion
+  // đã làm cho Motion) — ghim vị trí nhân vật/camera dọc theo path tại ĐÚNG phân số thời gian
+  // timeInRangeS/durationS (durationS = độ rộng pill "Path walk" cha gửi xuống, KHÔNG dùng PATH_SPEED cố
+  // định của startPathAnimation nữa — kéo pill dài/ngắn giờ chính là chỉnh tốc độ đi), kẹp t trong [0,1] —
+  // trước start thì đứng ở điểm đầu path, sau end thì đứng ở điểm cuối (khác Motion: path không có "dáng
+  // mặc định" để về, đứng yên tại 2 đầu path hợp lý hơn dạy lại). Dựng lại curve MỖI LẦN gọi (không cache
+  // qua pathAnimRef) vì hàm này chạy độc lập hẳn với setPathPlaybackActive/updatePathAnimation — tránh 2 cơ
+  // chế cùng đọc/ghi 1 entry gây xung đột trạng thái playing/elapsedMs.
+  function seekPathMotion(characterUrl: string, timeInRangeS: number, durationS: number) {
+    pathsRef.current.forEach((path) => {
+      if (path.targetUrl !== characterUrl || path.points.length < 2) return;
+      const group = findCharacterGroupByUrl(characterUrl) ?? findCameraGroup(characterUrl);
+      if (!group) return;
+      const CURVE_SAMPLES_PER_SEGMENT = 16;
+      const curve = new THREE.CatmullRomCurve3(path.points, false, "centripetal");
+      const curvePoints = curve.getPoints((path.points.length - 1) * CURVE_SAMPLES_PER_SEGMENT);
+      const cumulative: number[] = [0];
+      for (let i = 1; i < curvePoints.length; i++) {
+        cumulative.push(cumulative[i - 1] + curvePoints[i].distanceTo(curvePoints[i - 1]));
+      }
+      const total = cumulative[cumulative.length - 1];
+      if (total < 0.001) return;
+      const t = durationS > 0 ? Math.max(0, Math.min(1, timeInRangeS / durationS)) : 0;
+      const dist = t * total;
+      let segIndex = 0;
+      while (segIndex < cumulative.length - 2 && cumulative[segIndex + 1] < dist) segIndex++;
+      const segStart = cumulative[segIndex];
+      const segEnd = cumulative[segIndex + 1] ?? segStart;
+      const segLen = segEnd - segStart;
+      const segT = segLen > 0.0001 ? (dist - segStart) / segLen : 0;
+      const p0 = curvePoints[segIndex];
+      const p1 = curvePoints[segIndex + 1] ?? p0;
+      group.position.lerpVectors(p0, p1, segT);
+      const dir = new THREE.Vector3().subVectors(p1, p0);
+      const facing = (group.userData.pathFacing as "path" | "original" | undefined) ?? "path";
+      if (facing === "path" && dir.lengthSq() > 0.0001) group.rotation.y = Math.atan2(dir.x, dir.z);
+      if (attachedGroupRef.current === group) attachTranslateHandle(group);
+      reportTransform(group, characterUrl);
+    });
+  }
   // Chạy mỗi khung hình (gọi trong loop() render chính, truyền motionDelta giây — CÙNG delta dùng cho
   // AnimationMixer, không tạo Clock riêng) — nội suy vị trí từng path ĐANG playing dọc theo path theo
   // elapsedMs cộng dồn (không dùng mốc tuyệt đối performance.now(), để Dừng/Phát lại không cần tính bù
@@ -4772,6 +4830,34 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     ) as THREE.Group | undefined;
   }
 
+  // SỬA (phản hồi thật user: "gộp nhân vật" giờ phải cho gộp CẢ camera, không chỉ nhân vật với nhân vật —
+  // xem toggleGroupMember/leaveGroup mới ở ThreeDBuilderClient.tsx) — nhân vật lưu groupId trong state cha
+  // (characters[].groupId, đọc qua charactersRef), còn camera không có mảng state riêng ở cha nên lưu
+  // THẲNG trong group.userData.groupId (camera tự quản lý toàn bộ transform kiểu này, xem lookAtTargetUrl
+  // cùng cơ chế) — 2 hàm dưới đây ĐỌC GỘP cả 2 nguồn, dùng chung 1 namespace id (characterUrl/cameraList.id)
+  // y hệt mọi chỗ findCharacterGroupByUrl(id) ?? findCameraGroup(id) khác trong file này.
+  function getGroupId(id: string): string | undefined {
+    const fromChar = charactersRef.current.find((c) => c.url === id)?.groupId;
+    if (fromChar) return fromChar;
+    return (findCameraGroup(id)?.userData.groupId as string | undefined) ?? undefined;
+  }
+  function getGroupMemberIds(groupId: string, excludeId: string): string[] {
+    const charIds = charactersRef.current.filter((c) => c.groupId === groupId && c.url !== excludeId).map((c) => c.url);
+    const camIds = (sceneRef.current?.children ?? [])
+      .filter((c) => c.userData.isCameraObject === true && c.userData.groupId === groupId && c.userData.characterUrl !== excludeId)
+      .map((c) => c.userData.characterUrl as string);
+    return [...charIds, ...camIds];
+  }
+  // "Gộp"/"Tách nhóm" cho camera (panel camera, cùng tinh thần toggleGroupMember/leaveGroup bên nhân vật) —
+  // camera không có state cha nên set THẲNG userData.groupId rồi báo lại danh sách camera (reportCamerasList
+  // giờ gồm cả groupId) để panel biết hiện đúng badge "Đang gộp với".
+  function setCameraGroupId(id: string, groupId: string | null) {
+    const group = findCameraGroup(id);
+    if (!group) return;
+    group.userData.groupId = groupId ?? undefined;
+    reportCamerasList();
+  }
+
   // SỬA (phản hồi thật user, panel camera đầy đủ: "Look-at") — xoay vật thể camera để nhắm THẲNG vào 1
   // điểm world cụ thể, dùng CHUNG công thức lookAt+rotateY(PI)+up ổn định đã sửa lỗi gimbal-lock trước đó
   // (xem computeOrbitUpVector) — suy ngược az/pitch từ VECTOR hướng camera->target thật (không orbit quanh
@@ -4841,7 +4927,11 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     if (!scene) return;
     const list = scene.children
       .filter((c) => c.userData.isCameraObject === true)
-      .map((c) => ({ id: c.userData.characterUrl as string, name: (c.userData.cameraName as string) ?? "Camera" }));
+      .map((c) => ({
+        id: c.userData.characterUrl as string,
+        name: (c.userData.cameraName as string) ?? "Camera",
+        groupId: (c.userData.groupId as string | undefined) ?? null,
+      }));
     onCamerasListChanged(list);
   }
 
@@ -5342,6 +5432,25 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   // nên hiện toggle "Mirror" hay không (model cũ trước khi có tính năng này sẽ không có).
   function getCharacterMirrorAvailable(characterUrl: string): boolean {
     return (motionMixersRef.current.get(characterUrl)?.mirrorClips?.length ?? 0) > 0;
+  }
+
+  // SỬA (phản hồi thật user, video mẫu topview.ai: "khi thanh trượt thời gian trượt qua thời gian chuyển
+  // động nhân vật phải dừng" — kéo playhead trên timeline, nhân vật phải hiện ĐÚNG dáng tại đúng mốc giây
+  // đó, dừng hẳn khi playhead ra khỏi khoảng gán cho động tác) — ghim action ĐANG CHẠY của nhân vật này vào
+  // ĐÚNG mốc thời gian timeInClipS (giây, tính từ lúc clip bắt đầu — cha tự trừ offset motionRangeByChar
+  // trước khi gọi), KHÔNG để mixer tự chạy tiếp theo thời gian thật (action.paused=true) — dùng
+  // mixer.update(0) để áp pose ngay lập tức mà không làm trôi thời gian của action. % theo clip.duration để
+  // vẫn lặp đúng khi timeInClipS vượt quá 1 vòng clip (vd pill dài hơn clip gốc). Không làm gì nếu nhân vật
+  // chưa có action nào đang chạy (xem setCharacterMotion ở cha — phải gọi hàm đó gán clip trước).
+  function seekCharacterMotion(characterUrl: string, timeInClipS: number) {
+    const entry = motionMixersRef.current.get(characterUrl);
+    if (!entry || !entry.action) return;
+    const dur = entry.action.getClip().duration;
+    entry.action.paused = true;
+    entry.action.enabled = true;
+    entry.action.setEffectiveWeight(1);
+    entry.action.time = dur > 0 ? ((timeInClipS % dur) + dur) % dur : 0;
+    entry.mixer.update(0);
   }
 
   // SỬA (phát hiện lúc TEST THẬT trong trình duyệt: characterIKRef rỗng, quả cầu tay cầm không hề xuất
@@ -6233,12 +6342,14 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       setCameraLookAt,
       setCameraLookAtTarget,
       enterCameraLookAtTargetPickMode,
+      setCameraGroupId,
       setControlCameraActive,
       enterCameraViewById,
       exitCameraView,
       setCharacterMotion,
       getCharacterMotionNames,
       getCharacterMirrorAvailable,
+      seekCharacterMotion,
       setPathTarget,
       enterPathTargetPickMode,
       setPathTransform,
@@ -6247,6 +6358,7 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       selectPathById,
       deletePathById,
       setPathPlaybackActive,
+      seekPathMotion,
       enterHandPoseMode,
       exitHandPoseMode,
       saveCurrentPoseAs,
@@ -6746,14 +6858,16 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     // NHAU như 1 khối) — CHỈ áp dụng cho trục Y (xoay cả người tại chỗ, trường hợp dùng nhiều nhất) — chụp
     // lại vị trí X/Z + góc xoay Y hiện tại của MỌI nhân vật khác cùng nhóm, dùng làm gốc để tính lại vị trí
     // mỗi khung kéo trong applyRingDrag (xoay quanh pivotWorld — pivot CHUNG, không đổi suốt lượt kéo này).
+    // SỬA (phản hồi thật user: "gộp nhân vật" giờ cho gộp CẢ camera) — dùng getGroupId/getGroupMemberIds
+    // (gộp cả characters[].groupId lẫn camera userData.groupId) thay vì chỉ lọc mảng characters như trước,
+    // và resolve từng id qua findCharacterGroupByUrl ?? findCameraGroup để chụp đúng group của camera nữa.
     const myUrl = attachedCharacterUrlRef.current;
-    const myGroupId = myUrl ? characters.find((c) => c.url === myUrl)?.groupId : undefined;
-    if (axis === "y" && myGroupId) {
-      ringDragGroupRef.current = characters
-        .filter((c) => c.groupId === myGroupId && c.url !== myUrl)
-        .map((c) => {
-          const og = findCharacterGroupByUrl(c.url);
-          return og ? { url: c.url, startX: og.position.x, startZ: og.position.z, startRotY: og.rotation.y } : null;
+    const myGroupId = myUrl ? getGroupId(myUrl) : undefined;
+    if (axis === "y" && myGroupId && myUrl) {
+      ringDragGroupRef.current = getGroupMemberIds(myGroupId, myUrl)
+        .map((id) => {
+          const og = findCharacterGroupByUrl(id) ?? findCameraGroup(id);
+          return og ? { url: id, startX: og.position.x, startZ: og.position.z, startRotY: og.rotation.y } : null;
         })
         .filter((v): v is { url: string; startX: number; startZ: number; startRotY: number } => v !== null);
     } else {
@@ -6822,7 +6936,8 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       const cos = Math.cos(delta);
       const sin = Math.sin(delta);
       for (const snap of ringDragGroupRef.current) {
-        const og = findCharacterGroupByUrl(snap.url);
+        // SỬA (gộp camera) — snap.url giờ có thể là camera id (xem beginRingDrag) nên resolve cả 2 nguồn.
+        const og = findCharacterGroupByUrl(snap.url) ?? findCameraGroup(snap.url);
         if (!og) continue;
         const relX = snap.startX - pivotX;
         const relZ = snap.startZ - pivotZ;
