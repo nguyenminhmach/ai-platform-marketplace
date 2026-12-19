@@ -1,5 +1,48 @@
 import { supabaseBrowser } from "@/lib/supabase-browser";
 
+// SỬA (phản hồi thật user: "khi tải ảnh lên ảnh đó dung lượng cao sẽ lâu, em giảm dung lượng xuống" —
+// rồi "tab hình ảnh nhanh hơn, không thể nói mạng được vì không phải 1 lần" — đúng, kiểm tra lại thì tab
+// "hình ảnh" (VideoTuYTuongClient.tsx, compressImageFile) đã có sẵn 1 chiến lược nén NHIỀU LƯỢT được tinh
+// chỉnh kỹ từ phản hồi thật trước đó, trong khi bản đầu của hàm này chỉ nén 1 LƯỢT DUY NHẤT và BỎ QUA hẳn
+// việc nén lại nếu ảnh đã nhỏ về KÍCH THƯỚC (dù dung lượng byte vẫn có thể rất nặng, ví dụ PNG chụp màn
+// hình ít màu nhưng nén kém) — kém hiệu quả hơn hẳn, đúng là KHÁC THẬT chứ không phải ngẫu nhiên do mạng.
+// Giờ áp dụng ĐÚNG cùng chiến lược đã được chứng minh hiệu quả đó: maxDimension 1800 + hạ dần chất lượng
+// qua nhiều lượt tới khi dưới ngưỡng mục tiêu (dùng blob.size THẬT, chính xác hơn ước lượng độ dài base64
+// của bản kia) hoặc hết lượt thử.
+export async function resizeImageFile(file: File, maxDim = 1800, targetBytes = 1.5 * 1024 * 1024): Promise<File> {
+  // GIF động: canvas chỉ lấy được 1 khung hình tĩnh, sẽ mất hoạt ảnh — giữ nguyên gốc, không nén.
+  if (file.type === "image/gif") return file;
+
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  if (!bitmap) return file;
+  const { width, height } = bitmap;
+  const scale = Math.min(1, maxDim / Math.max(width, height));
+  const targetW = Math.round(width * scale);
+  const targetH = Math.round(height * scale);
+  const canvas = document.createElement("canvas");
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    bitmap.close();
+    return file;
+  }
+  ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+  bitmap.close();
+
+  const qualitySteps = [0.85, 0.75, 0.6];
+  let best: Blob | null = null;
+  for (const q of qualitySteps) {
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", q));
+    if (!blob) continue;
+    best = blob;
+    if (blob.size <= targetBytes) break;
+  }
+  if (!best) return file;
+  const newName = file.name.replace(/\.[^.]+$/, "") + ".jpg";
+  return new File([best], newName, { type: "image/jpeg" });
+}
+
 // SỬA (bug thật đo được bằng curl -v): đường truyền từ máy khách tới IP Vercel bị nghẽn nặng khi gửi
 // body lớn — route trống chỉ làm `await req.text()` cũng treo y như route upload thật, loại hẳn khả
 // năng do code/app logic/Supabase. Ảnh base64 ~800KB từng mất 30s+ không xong dù route tới IP khác

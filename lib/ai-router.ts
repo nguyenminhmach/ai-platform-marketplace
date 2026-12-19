@@ -164,7 +164,14 @@ export async function callOpenRouter(
   maxTokens: number,
   systemPrompt: string,
   userInput: string,
-  imageDataUrl?: string | string[]
+  imageDataUrl?: string | string[],
+  // SỬA (phản hồi thật user: 2 lần gọi liên tiếp CÙNG 1 ảnh quay lưng, chỉ 1 chân thấy rõ — AI đổi chiều
+  // trái/phải của chân giữa 2 lần gọi, dù tay thì luôn nhất quán vì có đủ 2 điểm dữ liệu đối chiếu) —
+  // temperature mặc định 0.7 phù hợp cho mini-app sáng tạo (viết caption/mô tả...) nhưng KHÔNG hợp cho
+  // tác vụ cần số liệu ổn định/nhất quán giữa các lần gọi như ước lượng góc khớp — cho phép route gọi
+  // tự truyền temperature THẤP hơn riêng cho trường hợp đó, không đổi hành vi mặc định của mọi nơi khác
+  // đang gọi hàm này (giữ nguyên 0.7 nếu không truyền).
+  temperature = 0.7
 ): Promise<{ output: string; costUsd: number; tokensUsed: number }> {
   const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey) throw new Error("Chưa cấu hình OPENROUTER_API_KEY trong .env.local");
@@ -190,7 +197,7 @@ export async function callOpenRouter(
         { role: "user", content: userContent },
       ],
       max_tokens: maxTokens,
-      temperature: 0.7,
+      temperature,
       usage: { include: true },
     }),
   });

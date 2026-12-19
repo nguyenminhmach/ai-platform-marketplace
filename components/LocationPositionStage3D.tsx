@@ -6,6 +6,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { clone as cloneSkeleton } from "three/examples/jsm/utils/SkeletonUtils.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
+import type { EstimatedPose } from "@/lib/pose-types";
 // SỬA (phản hồi thật user: "kéo tay nhân vật tới 1 toạ độ, cánh tay tự uốn theo" — Inverse Kinematics) —
 // BAN ĐẦU định dùng `CCDIKSolver` có sẵn của three.js, nhưng nó bắt "đích" (target) phải là 1 bone THẬT
 // nằm trong skeleton.bones — push thêm 1 bone giả vào mảng đó đã gây hỏng skinning của MỌI nhân vật khi
@@ -128,6 +129,10 @@ export type PositionedCharacter = {
   // vật này, tuỳ chọn. Bỏ trống thì dùng mặc định "/models/man.glb" (hành vi cũ, không đổi gì cho các
   // nơi gọi hiện có — Story Video/LightSphereModal không truyền field này).
   modelUrl?: string;
+  // THÊM (tính năng "so sánh 3D với ảnh gốc") — URL ảnh 2D tham khảo đã dùng để tạo dáng nhân vật này gần
+  // nhất (qua AI LLM/MediaPipe/Click khớp tay) — lưu lại để nút "So sánh với ảnh gốc" biết dùng ảnh nào,
+  // không bắt user tải lại ảnh lần nữa. undefined = nhân vật này chưa từng tạo dáng từ ảnh nào.
+  referencePhotoUrl?: string;
   // SỬA (phản hồi thật user: "không có chiều lên xuống à" — xác nhận muốn thêm mũi tên lên/xuống để
   // nhấc nhân vật khỏi mặt sàn, vd đứng lên bậc thang) — độ cao world unit so với mặt sàn (0 = đứng
   // ngay trên sàn, mặc định khi bỏ trống). Chỉ ảnh hưởng hiển thị 3D, không đụng tới x/y (vị trí ngang
@@ -374,7 +379,7 @@ type Props = {
   // — khung timeline bên cha cần biết path NÀO đang gán cho nhân vật NÀO để vẽ thêm 1 hàng "Path" riêng
   // (giống hàng Motion) — thêm targetUrl vào payload, báo lại mỗi khi path được gán/bỏ gán đích (xem
   // reportPathList, giờ gọi thêm trong setPathTarget), không chỉ lúc tạo/xoá path như trước.
-  onPathListChange?: (paths: { id: string; name: string; targetUrl: string | null }[]) => void;
+  onPathListChange?: (paths: { id: string; name: string; targetUrl: string | null; secondaryTargetUrls: string[] }[]) => void;
   // SỬA (phản hồi thật user: "lưu dáng tay lại bằng code, đặt tên, gọi lại bằng tên") — báo ngược TOÀN
   // BỘ danh sách tên dáng tay đã lưu mỗi khi có dáng mới được lưu/xoá, cùng tinh thần onPathListChange
   // ở trên — dáng KHÔNG gắn với 1 nhân vật cụ thể (lưu quaternion khớp, áp được cho bất kỳ nhân vật nào
@@ -385,6 +390,14 @@ type Props = {
   // để cha quyết định hiện/ẩn phần "Lưu dáng"/danh sách dáng đã lưu bên panel phải, không cần cha tự giữ
   // nút bấm nào nữa (tránh 2 nút trùng chức năng ở 2 chỗ khác nhau).
   onPoseEditChange?: (active: boolean) => void;
+  // SỬA (phản hồi thật user: "khi áp dụng đèn bóng không đúng theo trong ánh sáng" — modal "Thiết lập
+  // ánh sáng mới" (LightSphereModal) trước đây CHỈ lưu vào state `lightSettings` ở component cha, KHÔNG
+  // hề truyền xuống đây — đèn/bóng thật trong khung 3D vẫn luôn cố định vị trí (1,3,2) mặc định bất kể
+  // modal "Áp dụng" gì, nên bóng không bao giờ khớp hướng đèn khách vừa chỉnh. Prop mới này nhận ĐÚNG
+  // mảng settings đó (kiểu lặp lại LightSettings từ LightSphereModal.tsx — khai riêng ở đây, KHÔNG import
+  // thẳng từ components/story-video để tránh phụ thuộc chéo 2 thư mục không liên quan) — null/rỗng =
+  // chưa chỉnh gì, giữ NGUYÊN đèn mặc định cũ (không đổi hành vi với khách chưa mở modal bao giờ).
+  lightSettings?: { azimuth: number; elevation: number; color: string; brightness: number; spread: number }[] | null;
 };
 
 export type PathTransformInfo = {
@@ -409,6 +422,15 @@ type PathState = {
   group: THREE.Group | null;
   transform: { rotationX: number; rotationY: number; rotationZ: number; scaleX: number; scaleY: number; scaleZ: number };
   targetUrl: string | null;
+  // SỬA (phản hồi thật user: "1 path cho phép gán nhiều đích cùng lúc" — xác nhận qua chat, sau khi hỏi
+  // "giữ nguyên mỗi path 1 đích hay đổi sang nhiều đích") — targetUrl vẫn là đích CHÍNH (giữ NGUYÊN mọi
+  // hành vi cũ: gắn cố định/lock-to-path, kéo tay cầm path thì đích chính di chuyển theo điểm đầu, v.v. —
+  // không đụng vào bất kỳ chỗ nào đọc path.targetUrl có sẵn). secondaryTargetUrls là danh sách nhân vật/
+  // camera KHÁC cùng ĐI DỌC path này khi Play/scrub timeline (seekPathMotion/updatePathAnimation), nhưng
+  // KHÔNG có hành vi lock-to-path/snap-điểm-đầu như đích chính — đơn giản hơn, đủ cho nhu cầu "nhiều người
+  // cùng đi 1 đường". Mỗi url (chính lẫn phụ) có hàng "Path" + pill "Path walk" RIÊNG trên timeline, vì
+  // pathRangeByChar ở ThreeDBuilderClient.tsx vốn đã đánh theo characterUrl, không theo pathId.
+  secondaryTargetUrls: string[];
 };
 
 // SỬA (phản hồi thật user: "kéo tay nhân vật tới 1 toạ độ, cánh tay tự uốn theo" — pose tay bằng IK) — gói
@@ -430,6 +452,24 @@ type ArmIKEntry = {
   // solveArmIK) — kéo poleDummy không đổi vị trí bàn tay, chỉ đổi hướng khuỷu.
   poleDummy: THREE.Object3D;
   poleHandleMesh: THREE.Mesh; // quả cầu (màu khác hẳn handleMesh) tại vị trí poleDummy, dùng để bấm/kéo
+  // THÊM (tính năng "tạo dáng từ ảnh" — xem applyEstimatedPose/setLimbAnglePose) — dáng bind-pose GỐC của
+  // 2 xương trong linkBones, chụp NGAY lúc buildLimbIK chạy (trước khi IK/pose nào từng áp), cùng tinh
+  // thần bindQuat của BodyJointRig/FingerSegment. rootRelativeBindQuat quy đổi bindQuat đó về không gian
+  // CỤC BỘ của nhân vật (gốc = group cha, KHÔNG tính rotation hiện tại của group — xem ghi chú đầy đủ ở
+  // setLimbAnglePose) — đo bằng getWorldQuaternion() tại thời điểm bind rồi trừ ngược rotation group ra,
+  // KHÔNG dò theo tên xương cha (Shoulder/Abdomen/Torso...) như buildBodyJointRig làm cho Hips→Spine, vì
+  // tên các xương trung gian giữa Hips và vai/háng khác nhau tuỳ rig (man.glb có Abdomen/Torso/Shoulder,
+  // Mixamo có Spine/Spine1/Spine2/LeftShoulder...) — đi qua scene graph thật (getWorldQuaternion) cho
+  // cùng 1 kết quả toán học y hệt cách buildBodyJointRig tích luỹ bằng tên, nhưng không phụ thuộc biết
+  // trước tên bất kỳ xương trung gian nào, nên dùng được cho MỌI rig mà không cần thêm danh sách tên mới.
+  upperBindQuat: THREE.Quaternion;
+  upperRootRelativeBindQuat: THREE.Quaternion;
+  lowerBindQuat: THREE.Quaternion;
+  lowerRootRelativeBindQuat: THREE.Quaternion;
+  // THÊM (khớp cổ chân — xem setLimbAnglePose) — bind-pose của CHÍNH effectorBone (bàn chân/bàn tay), cùng
+  // kỹ thuật upper/lowerBindQuat ở trên.
+  effectorBindQuat: THREE.Quaternion;
+  effectorRootRelativeBindQuat: THREE.Quaternion;
 };
 
 // SỬA (phản hồi thật user: "làm thêm khớp ngón tay" — hiện tại không chỉnh cho bàn tay nắm được) — mỗi
@@ -522,6 +562,37 @@ export type LocationPositionStage3DHandle = {
   // tilt-down/pan-left/pan-right/crane-up/crane-down/dolly-in/static) SỐNG trong khung 3D, trên camera
   // ĐANG CHỌN hoặc camera mới đặt gần nhất nếu chưa chọn — xem playCameraMove.
   playCameraMove: (moveType: string) => void;
+  // THÊM (phản hồi thật user: "camera tiến vào quanh cô gái quay 1 vòng rồi chuyển sang người đàn ông" —
+  // chạy NHIỀU bước liên tiếp, có cả orbit quanh 1 nhân vật + cắt cảnh sang nhân vật khác — xem
+  // playCameraSequence/playCameraOrbit/playCameraCutTo). targetUrl bắt buộc cho type "orbit"/"cut-to",
+  // không cần cho 8 type đơn cũ (tilt/pan/crane/dolly/static).
+  // THÊM (phản hồi thật user: "làm thật chức năng Timeline" — cần biết ĐÃ CHẠY TRÊN camera nào + điểm xuất
+  // phát thật để ghi thành 1 "dải" trên track Transform, xem setCameraSequenceAtTime) — trả về null nếu
+  // không tìm thấy camera nào để chạy (không nên xảy ra sau khi playCameraSequenceWhenReady đã tự đảm bảo
+  // có camera, nhưng vẫn khai báo khả năng null cho đúng thực tế).
+  // SỬA (phản hồi thật user, prompt điện ảnh thật có timing riêng từng giai đoạn: "0-4 giây"/"4-11
+  // giây"... — "20 giây" tổng) — thêm `durationSeconds` tuỳ chọn mỗi bước (AI/khách chỉ định rõ số giây
+  // thật, không dùng mặc định cố định nữa khi có khai báo — xem getCameraStepDurationSec).
+  // SỬA (phản hồi thật user: "quay cô gái từ ngực trở lên" — thêm `framing` tuỳ chọn mỗi bước "orbit":
+  // "full" (toàn thân, mặc định) hoặc "upper" (cận ngực/mặt) — xem resolveOrbitFraming).
+  playCameraSequence: (
+    steps: { type: string; targetUrl?: string; durationSeconds?: number; framing?: "full" | "upper" }[]
+  ) => Promise<{ cameraId: string; startPos: { x: number; y: number; z: number }; startQuat: { x: number; y: number; z: number; w: number } } | null>;
+  // Bản "chờ sẵn sàng" của playCameraSequence — chờ MỌI targetUrl trong chuỗi tải model xong trước khi
+  // chạy, tránh orbit/cut-to bỏ qua lặng lẽ nếu gọi ngay sau khi vừa addCharacterAt.
+  playCameraSequenceWhenReady: (
+    steps: { type: string; targetUrl?: string; durationSeconds?: number; framing?: "full" | "upper" }[]
+  ) => Promise<{ cameraId: string; startPos: { x: number; y: number; z: number }; startQuat: { x: number; y: number; z: number; w: number } } | null>;
+  // THÊM (phản hồi thật user: "làm thật Timeline", kéo playhead phải thấy camera di chuyển đúng quỹ đạo) —
+  // đặt camera THẲNG vào đúng tư thế tại mốc giây `elapsedSeconds` trong chuỗi đã ghi lại, KHÔNG chạy
+  // animation (set 1 lần, xem computeCameraSequenceStateAtTime) — dùng khi scrub timeline.
+  setCameraSequenceAtTime: (
+    cameraId: string,
+    startPos: { x: number; y: number; z: number },
+    startQuat: { x: number; y: number; z: number; w: number },
+    steps: { type: string; targetUrl?: string; durationSeconds?: number; framing?: "full" | "upper" }[],
+    elapsedSeconds: number
+  ) => void;
   // SỬA (phản hồi thật user, gửi ảnh mẫu panel đầy đủ: dropdown chọn camera + Transform + Lens + Control
   // camera + Look-at) — chọn 1 camera theo ĐÚNG id (từ dropdown bên panel, khác hẳn bấm trực tiếp trong
   // khung 3D nhưng dùng chung cơ chế chọn bên dưới).
@@ -566,6 +637,13 @@ export type LocationPositionStage3DHandle = {
     clipName: string | null,
     opts?: { speed?: number; trimStart?: number; trimEnd?: number; mirror?: boolean }
   ) => void;
+  // Bản "chờ sẵn sàng" của setCharacterMotion — dùng khi vừa addCharacterAt 1 nhân vật MỚI (model .glb
+  // tải bất đồng bộ, chưa chắc đã sẵn sàng ngay khung hình kế tiếp), xem ghi chú đầy đủ ở khai báo hàm.
+  setCharacterMotionWhenReady: (
+    characterUrl: string,
+    clipName: string | null,
+    opts?: { speed?: number; trimStart?: number; trimEnd?: number; mirror?: boolean }
+  ) => void;
   // Trả về danh sách tên clip model .glb của nhân vật này THẬT SỰ có (rỗng nếu model không có animation
   // nào) — panel "Motions" bên cha gọi để biết nên hiện nút động tác nào, không đoán trước theo modelUrl.
   getCharacterMotionNames: (characterUrl: string) => string[];
@@ -582,6 +660,20 @@ export type LocationPositionStage3DHandle = {
   // SỬA (nhiều path) — pathId: ĐÚNG path nào đang được gán đích (trước đây ngầm hiểu luôn là "path duy
   // nhất đang tồn tại").
   setPathTarget: (pathId: string, characterUrl: string | null) => void;
+  // SỬA (phản hồi thật user, video mẫu topview.ai: dialog "Render preview") — chụp 1 ảnh tĩnh THẬT từ
+  // camera cameraId tại kích thước widthPx×heightPx, trả về data URL PNG (null nếu không tìm thấy camera).
+  renderCameraSnapshot: (cameraId: string, widthPx: number, heightPx: number) => string | null;
+  // SỬA (phản hồi thật user: "có" — xuất Video trong dialog "Render preview") — 3 hàm dùng CHUNG cho 1
+  // lượt ghi video (begin 1 lần -> renderFrame NHIỀU lần, mỗi khung hình -> end 1 lần dọn dẹp) — xem
+  // ghi chú đầy đủ ở videoCaptureRef. beginVideoCapture trả về canvas để cha gọi .captureStream() cho
+  // MediaRecorder; null nếu không tìm thấy camera.
+  beginVideoCapture: (cameraId: string, widthPx: number, heightPx: number) => HTMLCanvasElement | null;
+  renderVideoCaptureFrame: (cameraId: string) => void;
+  endVideoCapture: () => void;
+  // SỬA (phản hồi thật user: "1 path cho phép gán nhiều đích cùng lúc") — thêm/bớt 1 nhân vật/camera KHÁC
+  // cùng đi dọc path này (ngoài đích chính targetUrl) — xem addPathSecondaryTarget/removePathSecondaryTarget.
+  addPathSecondaryTarget: (pathId: string, characterUrl: string) => void;
+  removePathSecondaryTarget: (pathId: string, characterUrl: string) => void;
   // "Select from viewport" — bật chế độ "cú bấm TIẾP THEO trong khung 3D trúng nhân vật nào thì gán nhân
   // vật đó làm đích" (xem pathTargetPickModeRef trong handlePointerDown), thay vì chọn qua dropdown. pathId
   // (nhiều path) — path nào đang chờ gán đích.
@@ -615,6 +707,10 @@ export type LocationPositionStage3DHandle = {
   // Xoá hẳn 1 path theo id (nút "✕" trong list) — dọn scene + gỡ gizmo nếu path đó đang chọn/đang sửa,
   // cùng logic disposal đã có sẵn ở nhánh Delete/Backspace trong handlePointerDown/useEffect phím tắt.
   deletePathById: (id: string) => void;
+  // THÊM (user: "làm nhân bản path và props") — Nhân bản 1 path theo id, trả về id path mới (hoặc null
+  // nếu path nguồn không tồn tại/chưa có điểm nào) để nơi gọi tiện tự chọn path mới luôn, xem
+  // duplicatePathById.
+  duplicatePathById: (id: string) => string | null;
   // SỬA (phản hồi thật user: "hãy làm chức năng di chuyển trên path") — bật/tắt animation đi-dọc-path cho
   // MỌI path đã gán đích (targetUrl) — gọi từ nút Play animation/Timeline ở ThreeDBuilderClient, xem ghi
   // chú đầy đủ ở setPathPlaybackActive.
@@ -639,6 +735,15 @@ export type LocationPositionStage3DHandle = {
   // dáng đó đã có sẵn trong customPosesRef (bộ nhớ phiên làm việc) trước, dùng cho "Thư viện dáng" (panel
   // bên phải, nguồn dáng admin lưu sẵn — khác hẳn danh sách "Lưu dáng" cá nhân/phiên làm việc bên Motions).
   applyPoseData: (characterUrl: string, poseData: Record<string, [number, number, number, number]>) => void;
+  // SỬA (lỗi thật user phát hiện: "nhân bản" 1 nhân vật đã tạo dáng bằng ảnh/SAM 3D Body ra 1 bản T-pose
+  // mặc định, KHÔNG giữ đúng dáng — nguyên nhân: dáng áp bằng applyEstimatedPose/setLimbAnglePose chỉ là
+  // quaternion đặt THẲNG lên bone của model GỐC, không tồn tại ở đâu khác để copy khi state cha sinh ra 1
+  // entry PositionedCharacter mới (model .glb mới luôn load ở bind-pose) — khác hẳn "Motion" (animation
+  // clip) vốn copy được chỉ bằng cách chép tên clip qua activeMotionByChar. Thêm hàm CHỤP LẠI dáng hiện
+  // tại thành bones snapshot (tái dùng NGUYÊN snapshotPoseBones đã có cho "Lưu dáng") để cha gọi NGAY TRƯỚC
+  // khi sinh bản sao, rồi áp lại bằng applyPoseDataWhenReady — tái dùng đúng cơ chế save/apply pose có sẵn,
+  // không viết lại gì mới.
+  getPoseSnapshot: (characterUrl: string) => Record<string, [number, number, number, number]> | null;
   // SỬA (phản hồi thật user: "tạo dáng xong lưu thì đã có tên dáng và nhân vật rồi" — bản "chờ sẵn sàng"
   // của applyPoseData, dùng ngay sau khi CHA vừa thêm 1 nhân vật MỚI rồi gọi áp dáng lên liền (model .glb
   // tải bất đồng bộ, chưa chắc đã sẵn sàng ngay khung hình kế tiếp) — xem applyPoseDataWhenReady.
@@ -646,6 +751,11 @@ export type LocationPositionStage3DHandle = {
   // SỬA (phản hồi thật user: "làm thêm khớp ngón tay") — "độ nắm" 1 bàn tay, 0 = xoè đúng bind-pose gốc,
   // 1 = nắm chặt hết cỡ (có thể truyền số lẻ như 0.5 để nắm hờ) — xem setHandGrip.
   setHandGrip: (characterUrl: string, side: "left" | "right", amount: number) => void;
+  // THÊM (phản hồi thật user: "vào đâu chỉnh" — thêm thanh trượt chỉnh cổ chân, xem setFootAnglePose) —
+  // footBend/footTwist tính bằng RADIAN, truyền ĐỦ CẢ 2 mỗi lần (không cộng dồn), cùng quy ước setHandGrip/
+  // setBodyJointPose ở trên — hoạt động độc lập với setLimbAnglePose, không cần biết raise/outward/kneeBend/
+  // twist hiện tại (đọc thẳng quaternion ống chân LÚC GỌI, dùng được cả khi chân đang ở tư thế do kéo IK).
+  setFootAnglePose: (characterUrl: string, side: "left" | "right", footBend: number, footTwist: number) => void;
   // SỬA (phản hồi thật user: "làm tiếp khớp hông và khớp cổ", chọn kiểu "thanh trượt góc xoay") — mỗi khớp
   // (hip = xương Hips, neck = xương Neck) có 3 góc ĐỘC LẬP: lean (nghiêng trái/phải), bend (cúi/ngửa), twist
   // (xoay) — tính bằng RADIAN, truyền ĐỦ CẢ 3 giá trị mỗi lần gọi (không cộng dồn/nhớ giá trị cũ bên trong,
@@ -656,6 +766,27 @@ export type LocationPositionStage3DHandle = {
     joint: "hip" | "neck",
     pose: { lean: number; bend: number; twist: number }
   ) => void;
+  // THÊM (tính năng "tạo dáng từ ảnh") — áp 1 EstimatedPose (góc độ ước lượng từ ảnh qua
+  // /api/story-video/ai-pose-estimate) lên nhân vật này. WhenReady = bản tự chờ model .glb tải xong,
+  // dùng ngay sau khi vừa addCharacter một nhân vật mới (giống applyPoseDataWhenReady).
+  applyEstimatedPose: (characterUrl: string, angles: EstimatedPose) => void;
+  applyEstimatedPoseWhenReady: (characterUrl: string, angles: EstimatedPose) => void;
+  // THÊM (tính năng "click điểm khớp trên ảnh 2D + độ sâu") — xem ghi chú đầy đủ ở getArmBoneLengths.
+  getArmBoneLengths: (
+    characterUrl: string
+  ) => { left: { upper: number; lower: number }; right: { upper: number; lower: number } } | null;
+  focusViewCounteringTwist: (spineTwistDeg: number, bodyYawDeg?: number) => void;
+  // THÊM (gắn phụ kiện 3D vào xương nhân vật — vd túi xách đeo chéo) — xem ghi chú đầy đủ ở
+  // propAttachmentsRef/attachPropToCharacter. boneLabel: "hips"|"chest"|"leftShoulder"|"rightShoulder".
+  attachPropToCharacter: (
+    propUrl: string,
+    characterUrl: string,
+    boneLabel: string,
+    offsetPosition: [number, number, number],
+    offsetRotationDeg: [number, number, number]
+  ) => boolean;
+  detachPropFromCharacter: (propUrl: string) => { worldPosition: [number, number, number]; worldRotationY: number } | null;
+  getPropAttachment: (propUrl: string) => { characterUrl: string; boneName: string } | null;
 };
 
 function loadImageEl(url: string): Promise<HTMLImageElement> {
@@ -707,6 +838,32 @@ function movingAverage1D(arr: number[], radius: number): number[] {
   return out;
 }
 
+// SỬA (phản hồi thật user, gửi ảnh patio bị "vặn như lều" — xác nhận qua đọc code: từ khi bỏ lọc mask
+// đất (xem ghi chú ở buildGroundDepthCalibration, quyết định ĐÚNG, không đảo lại), 1 VẬT THỂ SÁNG CỤC BỘ
+// nằm giữa khung hình (ở đây là mặt bàn tròn phản chiếu ánh sáng, sáng hơn hẳn nền gạch xung quanh) làm
+// độ sáng trung bình đúng dải hàng đó TĂNG VỌT bất thường — và vì bước sau ép "tăng dần nghiêm ngặt" bằng
+// running-max, giá trị tăng vọt đó bị KHOÁ CỨNG vĩnh viễn cho MỌI hàng phía sau (running max không bao
+// giờ giảm), nén toàn bộ phần sàn thật còn lại vào 1 dải cực hẹp -> đúng hiện tượng "1 bước nhảy Z khổng
+// lồ tại 1 chỗ" khiến texture ảnh thật bị kéo giãn/xé toạc tại đúng vị trí đó khi dán lên lưới. Thêm bộ
+// lọc TRUNG VỊ (median, không phải trung bình) trước bước làm mượt — trung vị có tính "kháng nhiễu đột
+// biến cục bộ" (1 vật sáng hẹp vài chục hàng giữa nền tối rộng sẽ bị trung vị loại bỏ hoàn toàn, khác hẳn
+// trung bình/running-max vốn vẫn bị kéo lệch bởi đúng 1 đợt tăng vọt) trong khi VẪN giữ được xu hướng
+// sáng dần/tối dần chậm rãi thật của cả mặt sàn theo phối cảnh — không đảo lại quyết định "phủ toàn ảnh,
+// không lọc theo mask" đã chốt trước đó (ảnh sương mù/núi xa vẫn có đủ dữ liệu mọi hàng như cũ).
+function medianFilter1D(arr: number[], radius: number): number[] {
+  const out = new Array(arr.length);
+  const windowBuf: number[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    windowBuf.length = 0;
+    for (let j = Math.max(0, i - radius); j <= Math.min(arr.length - 1, i + radius); j++) {
+      windowBuf.push(arr[j]);
+    }
+    windowBuf.sort((a, b) => a - b);
+    out[i] = windowBuf[Math.floor(windowBuf.length / 2)];
+  }
+  return out;
+}
+
 // Dựng bảng hiệu chuẩn "hàng ảnh <-> độ gần/xa thật" cho 1 ảnh bối cảnh — gọi 1 lần khi ảnh có
 // depthImageUrl, cache lại trong state, dùng cho MỌI lượt quy đổi 2D<->3D sau đó (đặt nhân vật từ ảnh
 // 2D, đọc lại vị trí khi kéo gizmo trong 3D, và từ giờ CẢ texture phủ sàn — xem buildFlatGroundGeometry).
@@ -749,7 +906,10 @@ async function buildGroundDepthCalibration(depthUrl: string): Promise<GroundCali
     // 5) để giảm hiện tượng "đoạn phẳng" (plateau) do nhiễu điểm ảnh cục bộ tạo ra khi ép đơn điệu bên
     // dưới (đã đo thấy xảy ra thật trên dải dữ liệu hẹp trước đây, vẫn có thể xảy ra dù hiếm hơn khi phủ
     // toàn bộ ảnh).
-    const nearnessRaw = movingAverage1D(rowBrightness, 9);
+    // Bán kính 25 ~ đủ rộng để loại bỏ 1 dải vật thể sáng cục bộ (bàn/ghế/mái che) rộng tới ~50 hàng ảnh
+    // liên tiếp (xem ghi chú ở medianFilter1D) trước khi làm mượt bằng trung bình như cũ.
+    const despiked = medianFilter1D(rowBrightness, 25);
+    const nearnessRaw = movingAverage1D(despiked, 9);
 
     // Ép ĐƠN ĐIỆU TĂNG DẦN theo thứ tự hàng (ảnh thật luôn có nhiễu cục bộ phá vỡ tính đơn điệu lý
     // thuyết của 1 mặt phẳng đất hoàn hảo) — bắt buộc để nghịch đảo (độ sâu -> hàng) có nghĩa. Dùng
@@ -1023,6 +1183,12 @@ function buildEdgeOutline(positions: Float32Array, gridW: number, gridH: number)
 // toàn bộ "vùng bắt" bị co lại còn ~73% và lệch về phía góc trên-trái so với hình vẽ thật mắt nhìn thấy,
 // đúng y hệt triệu chứng "gần tâm mới bắt trúng cung ở rìa". Gộp về 1 hằng số DUY NHẤT dùng chung cho cả
 // renderer lẫn CSS div để không thể lệch nhau lần nữa.
+// SỬA (phản hồi thật user: "khi không có camera thì lấy màn hình chính để render" — dialog "Render
+// preview" cho phép xuất ảnh/video từ chính góc nhìn orbit đang xem trong khung 3D chính, không bắt buộc
+// phải đặt 1 vật thể camera nào — xem renderCameraSnapshot/beginVideoCapture/renderVideoCaptureFrame nhận
+// giá trị sentinel NÀY làm cameraId thay vì 1 id camera thật) — export để ThreeDBuilderClient.tsx dùng
+// ĐÚNG 1 hằng số, không gõ tay chuỗi lặp lại ở 2 nơi dễ lệch nhau.
+export const EXPORT_CURRENT_VIEW_ID = "__current_view__";
 export const GIZMO_RING_SIZE = 220;
 // Tỉ lệ độ dày nét vẽ của vòng xoay so với bán kính — dùng CHUNG cho buildArcRing (lúc tạo) lẫn
 // setRingArcRange (lúc phồng/thu khi hover), tránh lệch nhau như bug GIZMO_RING_SIZE từng gặp ở trên.
@@ -1117,6 +1283,7 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     onCharacterTransform,
     horizonY = 0.5,
     onCanvasReady,
+    lightSettings,
     characterHeightUnits = 1.6,
     cameraPreviewMountEl,
     onCamerasChanged,
@@ -1236,6 +1403,26 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       }
     >
   >(new Map());
+  // THÊM (phản hồi thật user: "có cách nào gắn cho nhân vật đeo túi được không" + "phải xoay theo nhân
+  // vật" — xác nhận cần vật thể 3D thật gắn vào xương, không phải ảnh AI chỉnh tĩnh) — theo dõi đồ vật
+  // (Props, rawScale=true) nào đang được GẮN vào xương của nhân vật nào (vd túi xách gắn vào Hông/Vai),
+  // kèm độ lệch vị trí/góc XOAY CỤC BỘ do user tự chỉnh (xem floating panel "Gắn phụ kiện"). Effect "Dựng
+  // lại mannequin" (xem reapplyPropAttachments bên dưới, gọi NGAY SAU khi dựng xong MỌI nhân vật/đồ vật)
+  // phải ĐỌC LẠI map này mỗi lần dựng lại — object Group của đồ vật bị HUỶ + TẠO MỚI mỗi lần effect đó
+  // chạy (giống mọi nhân vật khác), nên việc gắn-vào-xương (bone.add) phải làm LẠI từ đầu mỗi lần, không
+  // tồn tại được qua 1 lần dựng lại nếu không có cơ chế này — cùng nguyên lý với oldArmPoseSnapshots/
+  // oldHipsSnapshots (chụp trạng thái cần giữ TRƯỚC khi xoá, áp lại SAU khi dựng xong).
+  const propAttachmentsRef = useRef<
+    Map<
+      string, // url của ĐỒ VẬT (prop) đang gắn
+      {
+        characterUrl: string; // url của NHÂN VẬT đang đeo đồ vật này
+        boneName: string; // tên xương THẬT đã tìm thấy lúc gắn (không phải tên hiển thị như "Hông")
+        offsetPosition: [number, number, number];
+        offsetRotationDeg: [number, number, number];
+      }
+    >
+  >(new Map());
   // Hình học/vật liệu quả cầu tay cầm IK — DÙNG CHUNG cho mọi nhân vật/cả 2 tay (cùng kiểu dữ liệu object
   // 3D có thể gắn nhiều Mesh khác nhau trỏ chung 1 geometry/material, không tốn thêm bộ nhớ GPU mỗi lần
   // dựng lại mannequin — khác hẳn kiểu "tạo mới + dispose" của rebuildPathVisual, vì ở đó hình dạng đổi
@@ -1249,6 +1436,20 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   // Nhân vật NÀO đang ở chế độ "chỉnh dáng tay" (null = không có ai, 2 quả cầu tay của MỌI nhân vật đều
   // ẩn) — chỉ 1 nhân vật tại 1 thời điểm, giống pattern selectedPathIdRef/attachedGroupRef.
   const poseEditCharacterUrlRef = useRef<string | null>(null);
+  // SỬA (lỗi thật phát hiện qua video user gửi: "chọn Motions và chỉnh, sau đó tắt đi, chọn di chuyển nhân
+  // vật lại đứng lên, làm mất tư thế ngồi" — xảy ra NGAY SAU khi đã fix "đứng lên lúc đang chỉnh dáng" ở
+  // trên) — root cause: fix TRƯỚC chỉ đóng băng mixer.update() trong lúc CÒN ĐANG ở chế độ chỉnh dáng IK
+  // (poseEditCharacterUrlRef), nhưng fadeOut(0.2) gọi lúc vào chế độ đó (enterHandPoseMode ->
+  // setCharacterMotion(url,null)) vẫn còn NẰM CHỜ dở dang (mixer.update() bị đóng băng nên fade không hề
+  // tiến triển) — ngay khi THOÁT chế độ chỉnh dáng (mixer.update() được bỏ chặn lại), fade dở dang đó mới
+  // thực sự "nổ ra", kéo nhân vật từ tư thế Ngồi+IK về thẳng bind pose đứng trong vòng 0.2s còn lại. Thêm 1
+  // tập hợp RIÊNG lưu những nhân vật đang "đóng băng tư thế tuỳ chỉnh" (vào bằng enterHandPoseMode/
+  // applyCustomPose/applyPoseData..., ra bằng setCharacterMotion với 1 clipName THẬT — xem 2 chỗ còn lại) —
+  // khác hẳn poseEditCharacterUrlRef (chỉ đúng lúc ĐANG mở bảng chỉnh), tập hợp này VẪN giữ nguyên SAU KHI
+  // đã thoát/đóng bảng, để loop() tiếp tục bỏ qua mixer.update() CHO TỚI KHI nhân vật đó được gán 1 Motion
+  // mới thật sự (không áp dụng cho nút "Dừng" bình thường — "Dừng (về dáng đứng mặc định)" vẫn cần fade về
+  // bind pose như thiết kế, nên KHÔNG thêm nhân vật vào tập hợp này khi dừng qua nút đó).
+  const frozenPoseUrlsRef = useRef<Set<string>>(new Set());
   // Đang kéo ĐÚNG tay nào của nhân vật nào (null = không đang kéo) — đọc trong handlePointerMove để biết
   // áp kết quả kéo (applyIKHandDrag) cho đúng cánh tay nào.
   const ikDraggingRef = useRef<{
@@ -1450,6 +1651,13 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   const floatingBodyJointRef = useRef<
     Map<string, { hip: { lean: number; bend: number; twist: number }; neck: { lean: number; bend: number; twist: number } }>
   >(new Map());
+  // THÊM (phản hồi thật user: "cho vào ô chỉnh dáng toàn thân" — trước đó làm riêng 1 panel chỉ hiện khi
+  // bấm trúng chấm cam bàn chân, user muốn gộp LUÔN vào bảng nổi này cho đỡ phải đi tìm/bấm đúng chấm nhỏ —
+  // xoá hẳn panel riêng đó, xem lịch sử sửa onIKHandleSelect) — độ (không phải radian, quy đổi lúc gọi
+  // setFootAnglePose), y hệt floatingHandGripRef/floatingBodyJointRef ở trên.
+  const floatingFootAdjustRef = useRef<
+    Map<string, { left: { bend: number; twist: number }; right: { bend: number; twist: number } }>
+  >(new Map());
   // SỬA (phản hồi thật user: "khi lưu vào máy tính thì lưu vào ổ D hay ổ C" — làm rõ: trình duyệt KHÔNG
   // cho web tự ý ghi file vào 1 ổ đĩa chỉ định, chỉ có 2 cách THẬT: localStorage (ẩn, không chọn được nơi
   // lưu) hoặc tải file .json qua hộp thoại "Save As" của trình duyệt (user tự chọn nơi lưu) — user chọn
@@ -1496,6 +1704,78 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  // SỬA (phản hồi thật user: "khi áp dụng đèn bóng không đúng theo trong ánh sáng") — tham chiếu tới
+  // đúng 3 object đèn thật trong scene, để effect applyLightSettings (phụ thuộc prop lightSettings) sửa
+  // trực tiếp màu/vị trí/cường độ CÙNG đèn đang đổ bóng, thay vì modal "Thiết lập ánh sáng mới" chỉ lưu
+  // vào state component cha rồi không đụng gì tới scene thật (lỗi gốc khiến bóng không khớp ánh sáng).
+  const ambientLightRef = useRef<THREE.AmbientLight | null>(null);
+  const dirLightRef = useRef<THREE.DirectionalLight | null>(null);
+  const extraLightsGroupRef = useRef<THREE.Group | null>(null);
+  // SỬA (phản hồi thật user: "khi áp dụng đèn bóng không đúng theo trong ánh sáng") — effect ÁP DỤNG
+  // THẬT settings từ modal "Thiết lập ánh sáng mới" vào scene — trước đây modal chỉ "Áp dụng" vào state
+  // component cha (lightSettings), KHÔNG hề có đường dây nào chạm tới dirLight/ambientLight thật trong
+  // Three.js, nên đèn luôn đứng yên ở vị trí mặc định (1,3,2) bất kể khách chỉnh gì, khiến bóng đổ sai
+  // hướng so với quả cầu ánh sáng hiển thị trong modal. Công thức toạ độ cầu (azimuth/elevation -> x,y,z)
+  // CỐ Ý lặp lại ĐÚNG công thức sphericalToPosition trong LightSphereModal.tsx để hướng đèn ở đây khớp
+  // đúng hướng quả cầu khách thấy trong modal (left/right/front/back/top/bottom nhất quán 2 nơi).
+  // lightSettings rỗng/null (khách chưa từng mở modal) — GIỮ NGUYÊN đèn mặc định set cứng lúc dựng scene,
+  // không đổi hành vi với khách chưa chạm tới tính năng này.
+  useEffect(() => {
+    const ambientLight = ambientLightRef.current;
+    const dirLight = dirLightRef.current;
+    const extraGroup = extraLightsGroupRef.current;
+    if (!ambientLight || !dirLight || !extraGroup) return;
+    while (extraGroup.children.length > 0) {
+      const child = extraGroup.children[0];
+      extraGroup.remove(child);
+      (child as THREE.Light).dispose?.();
+    }
+    if (!lightSettings || lightSettings.length === 0) {
+      ambientLight.color.set(0xffffff);
+      ambientLight.intensity = 1.1;
+      dirLight.color.set(0xffffff);
+      dirLight.intensity = 1.2;
+      dirLight.position.set(1, 3, 2);
+      dirLight.shadow.radius = 1;
+      return;
+    }
+    // SỬA (test thật trên trình duyệt: chọn "Bên trái"/"Phải" (elevation=0, xem LIGHT_QUICK_POSITIONS)
+    // — đèn nằm ĐÚNG NGANG mặt sàn (y=0), bóng kéo dài gần như VÔ TẬN/biến mất hẳn khỏi khung nhìn, vì
+    // shadow camera orthographic nhìn gần như song song mặt đất) — kẹp elevation tối thiểu 20° khi tính
+    // VỊ TRÍ đèn cho mục đích đổ bóng, chỉ ảnh hưởng độ cao đèn (vẫn giữ đúng hướng trái/phải/trước/sau
+    // theo azimuth khách chọn), đủ để bóng đổ có độ dài hữu hạn, nhìn thấy được, giống ánh nắng xiên thật
+    // thay vì ánh sáng rạng đông/hoàng hôn gần như nằm ngang.
+    const MIN_ELEVATION = THREE.MathUtils.degToRad(20);
+    const clampElevationForShadow = (elevation: number) =>
+      elevation === 0 ? MIN_ELEVATION : Math.sign(elevation) * Math.max(Math.abs(elevation), MIN_ELEVATION);
+    const sphericalToLightPosition = (azimuth: number, elevation: number, radius: number) => {
+      const y = radius * Math.sin(elevation);
+      const r = radius * Math.cos(elevation);
+      const x = r * Math.sin(azimuth);
+      const z = r * Math.cos(azimuth);
+      return new THREE.Vector3(x, y, z);
+    };
+    const DIST = 4;
+    const [primary, ...rest] = lightSettings;
+    dirLight.position.copy(sphericalToLightPosition(primary.azimuth, clampElevationForShadow(primary.elevation), DIST));
+    const primaryColor = primary.color || "#ffffff";
+    dirLight.color.set(primaryColor);
+    const primaryIntensity = (THREE.MathUtils.clamp(primary.brightness, 0, 100) / 50) * 1.2;
+    dirLight.intensity = primaryIntensity;
+    // spread (0-100, "lan toả") -> độ mềm viền bóng (shadow.radius chỉ có tác dụng với PCFShadowMap/
+    // PCFSoftShadowMap, đúng loại renderer.shadowMap.type đã bật — xem effect dựng renderer phía trên).
+    dirLight.shadow.radius = (THREE.MathUtils.clamp(primary.spread, 0, 100) / 100) * 8 + 1;
+    ambientLight.color.set(primaryColor);
+    ambientLight.intensity = primaryIntensity * 0.9;
+    for (const extra of rest) {
+      const light = new THREE.DirectionalLight(
+        new THREE.Color(extra.color || "#ffffff"),
+        (THREE.MathUtils.clamp(extra.brightness, 0, 100) / 50) * 1.2
+      );
+      light.position.copy(sphericalToLightPosition(extra.azimuth, extra.elevation, DIST));
+      extraGroup.add(light);
+    }
+  }, [lightSettings]);
   // Raycast tìm nhân vật bị bấm trúng (xem pickMannequinAt/handlePointerDown) — bấm trúng LUÔN gắn gizmo
   // TransformControls ngay (không còn kiểu "kéo xoay tại chỗ" thô sơ cũ nữa). Dùng chung cho cả
   // pickRotateRingAt — SỬA (phản hồi thật user: "bỏ mũi tên...tạo 2 đường màu đỏ và xanh" — 2 cung
@@ -1827,16 +2107,48 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     // anisotropy chỉ xử lý được phần nhoè do góc nhìn chéo. Giới hạn ở 2 để tránh quá tải GPU trên màn
     // hình có pixel ratio rất cao.
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 3));
+    // SỬA (phản hồi thật user: "mình muốn có bóng nhân vật trên 3D thì phải làm đèn đúng không" — "có")
+    // — bật shadow map cho renderer, PCFSoftShadowMap cho viền bóng mềm tự nhiên thay vì răng cưa cứng
+    // của mặc định (BasicShadowMap).
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     mount.appendChild(renderer.domElement);
     rendererRef.current = renderer;
     onCanvasReady?.(renderer.domElement);
 
     const scene = new THREE.Scene();
     // SỬA (phản hồi thật user: "cho sáng lên tí nữa") — tăng nhẹ cả 2 nguồn sáng.
-    scene.add(new THREE.AmbientLight(0xffffff, 1.1));
+    const ambientLight = new THREE.AmbientLight(0xffffff, 1.1);
+    scene.add(ambientLight);
+    // SỬA (phản hồi thật user: "khi áp dụng đèn bóng không đúng theo trong ánh sáng") — giữ lại THAM
+    // CHIẾU (không chỉ add() xong bỏ qua) vào ambientLightRef/dirLightRef/extraLightsGroupRef, để effect
+    // riêng applyLightSettings (xem bên dưới, phụ thuộc prop lightSettings) có thể SỬA ĐÈN CÙNG 1 OBJECT
+    // này mỗi khi khách bấm "Áp dụng" ở modal "Thiết lập ánh sáng mới" — không tạo lại dirLight mới (sẽ
+    // phải cấu hình lại nguyên khối shadow.camera phía dưới mỗi lần, thừa thãi).
+    ambientLightRef.current = ambientLight;
     const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLightRef.current = dirLight;
     dirLight.position.set(1, 3, 2);
+    // SỬA (cùng lý do trên, "có") — bật đổ bóng cho đèn hướng này (nguồn sáng duy nhất có hướng rõ ràng,
+    // AmbientLight không có hướng nên không đổ bóng được). Khung nhìn chiếu bóng (shadow.camera) phải đủ
+    // RỘNG để phủ hết khu vực nhân vật di chuyển trên sàn (bán kính ~6, xem CircleGeometry(6,...) của
+    // ground ở dưới) — hẹp quá sẽ cắt cụt bóng ở nhân vật đứng xa tâm.
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.set(2048, 2048);
+    dirLight.shadow.camera.left = -8;
+    dirLight.shadow.camera.right = 8;
+    dirLight.shadow.camera.top = 8;
+    dirLight.shadow.camera.bottom = -8;
+    dirLight.shadow.camera.near = 0.1;
+    dirLight.shadow.camera.far = 20;
+    dirLight.shadow.bias = -0.0015;
     scene.add(dirLight);
+    // SỬA (cùng lý do trên) — nhóm chứa đèn PHỤ (đèn thứ 2/3/4 nếu khách bấm "+ Thêm ánh sáng" trong
+    // modal) — các đèn phụ này KHÔNG castShadow (tránh cộng dồn nhiều shadow camera tốn hiệu năng, và vì
+    // UI "spread"/độ mềm bóng chỉ áp dụng cho 1 đèn chính), chỉ góp thêm sáng/màu.
+    const extraLightsGroup = new THREE.Group();
+    scene.add(extraLightsGroup);
+    extraLightsGroupRef.current = extraLightsGroup;
 
     // Mặt đất mờ — chỉ để mắt có điểm neo chiều sâu khi xoay, không phải khối 3D thật dựng từ Fal.
     // SỬA (phản hồi thật user: "sao có chỗ sáng chỗ tối" — mesh này (hình tròn xám lớn bao quanh lưới,
@@ -2331,12 +2643,46 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       group.position.z = clampedZ;
       group.position.y = clampedElevation;
       if (!url) return;
-      onCharacterElevate?.(url, clampedElevation);
-      if (!onCharacterMove) return;
-      const x = Math.min(1, Math.max(0, clampedX / 5 + 0.5));
-      const depth = Math.min(5, Math.max(0, -clampedZ));
-      const y = depthToY2DResolved(depth, groundCalibRef.current, horizonYRef.current, 5);
-      onCharacterMove(url, { x, y });
+      // SỬA (phản hồi thật user, gửi video quay màn hình: "khi kéo nhân vật nam, nhân vật nữ trong thế
+      // ngồi bị nhảy lên" — bắt được qua tách frame video: objectChange bên dưới gọi onCharacterMove
+      // (setState ở cha) TRÊN MỌI khung hình trong lúc đang kéo (không chỉ lúc buông tay như 3 tay cầm
+      // path khác — pathMoveControls/pathPointControls/pathScaleDrag — đã áp dụng "commit on release" từ
+      // trước, xem ghi chú ở mấy chỗ đó), kích hoạt effect NẶNG "Dựng lại mannequin" LẶP LẠI LIÊN TỤC
+      // trong lúc kéo — effect đó xoá+dựng lại TOÀN BỘ model mọi nhân vật (không riêng nhân vật đang kéo),
+      // trong khoảnh khắc dựng lại, nhân vật khác đang có dáng tuỳ chỉnh (vd "ngồi") hiện tạm bind-pose/
+      // dáng mặc định TRƯỚC khi dáng ngồi được áp lại — đúng hiện tượng "nhảy lên" 1 khung hình rồi về
+      // lại dáng ngồi, bắt được rõ ở frame 238/433 của video. Dời việc báo state cha (report) xuống ĐÚNG 1
+      // LẦN DUY NHẤT ở đây (dragging-changed, value=false = buông chuột) — cùng pattern đã áp dụng cho 3
+      // tay cầm path kia — bao gồm CẢ các thành viên cùng nhóm (gộp nhân vật/camera), đọc vị trí CUỐI
+      // CÙNG của từng người (objectChange bên dưới vẫn di chuyển group.position THẬT của họ real-time,
+      // chỉ không còn gọi state cha nữa) thay vì phải tính lại delta.
+      // SỬA (cùng lý do ghi ở nhánh thành viên nhóm bên dưới) — chính nhân vật đang bị kéo cũng có thể đang
+      // đóng băng dáng tuỳ chỉnh (vd kéo thẳng nhân vật đang ngồi, không qua path/nhóm gì cả) — áp dụng
+      // đúng cùng 1 quy tắc: report NHẸ (reportTransform) thay vì report ĐẦY ĐỦ để tránh rebuild xoá mất
+      // dáng vừa chỉnh.
+      if (frozenPoseUrlsRef.current.has(url)) reportTransform(group, url);
+      else reportCharacterOrCameraMove(url, group);
+      const myGroupId = getGroupId(url);
+      if (myGroupId) {
+        for (const otherId of getGroupMemberIds(myGroupId, url)) {
+          const og = findCharacterGroupByUrl(otherId) ?? findCameraGroup(otherId);
+          if (!og) continue;
+          // SỬA (lỗi thật phản hồi user, ảnh chụp: "nhân vật đang ngồi (đã chỉnh dáng tay) tự dưng bị lẳng
+          // lên khỏi mặt đất" khi kéo DI CHUYỂN 1 thành viên KHÁC cùng nhóm, vd chiếc xe) — root cause:
+          // reportCharacterOrCameraMove gọi onCharacterElevate/onCharacterMove, cả 2 đều setCharacters ở
+          // ThreeDBuilderClient.tsx (tạo mảng `characters` MỚI) — kích hoạt effect "Dựng lại mannequin"
+          // XOÁ+DỰNG LẠI TOÀN BỘ skeleton của MỌI nhân vật, kể cả nhân vật ĐANG đóng băng dáng tuỳ chỉnh
+          // (frozenPoseUrlsRef, xem ghi chú đầy đủ ở đó) KHÔNG liên quan gì tới cú kéo này — skeleton MỚI
+          // dựng từ cloneSkeleton() luôn ở bind pose gốc, dáng ngồi+IK vừa chỉnh (chỉ tồn tại trên skeleton
+          // CŨ vừa bị xoá, chưa từng lưu vào state `characters`) mất sạch, model lại được auto-scale/đặt lại
+          // theo chiều cao BIND POSE (đứng thẳng) trong khi vị trí Y gốc vẫn tính theo điểm neo của dáng
+          // ngồi cũ — lệch hẳn khỏi mặt đất. Nhân vật đang đóng băng thì CHỈ cần report CHUYỂN ĐỘNG nhẹ
+          // (reportTransform — an toàn, không đụng `characters`) như đã làm cho case path ở propagateGroupMove,
+          // không cần/không nên gọi bản ĐẦY ĐỦ ở đây.
+          if (frozenPoseUrlsRef.current.has(otherId)) reportTransform(og, otherId);
+          else reportCharacterOrCameraMove(otherId, og);
+        }
+      }
     });
     transformControls.addEventListener("objectChange", () => {
       const obj = transformControls.object; // = gizmoHandle
@@ -2358,31 +2704,19 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       group.position.x = obj.position.x - rotatedOffset.x;
       group.position.z = obj.position.z - rotatedOffset.z;
       group.position.y = obj.position.y - rotatedOffset.y;
-      onCharacterElevate?.(url, group.position.y);
-      reportTransform(group, url);
-      if (!onCharacterMove) return;
-      // SỬA (phản hồi thật user: "kéo về trục Z thì ảnh 2D vị trí sai") — bản trước GHI ĐÈ NGƯỢC LẠI
-      // obj.position ngay trong lúc đang kéo (để kẹp biên) — TransformControls tự theo dõi vị trí nội
-      // bộ để tính delta cho bước kéo TIẾP THEO (dựa trên con trỏ chuột di chuyển bao nhiêu so với vị
-      // trí NÓ nhớ), nếu mình chen vào đổi obj.position giữa chừng thì làm lệch hẳn phép tính nội bộ đó
-      // ở bước sau — lệch rõ nhất ở trục Z vì biên hẹp hơn X (-5..0 so với -2.5..2.5) nên bị ghi đè
-      // thường xuyên hơn. SỬA: không đụng vào obj.position nữa trong lúc kéo — chỉ ĐỌC (không ghi), kẹp
-      // biên cho dữ liệu x,y gửi SANG 2D thôi, để nguyên vị trí 3D thật cho thư viện tự quản lý.
-      // SỬA LẦN 2 (phản hồi thật user: chấm 2D bay lên trời khi kéo xa) — y không còn tính tuyến tính
-      // theo obj.position.z nữa. SỬA LẦN 3 (phản hồi thật user: "cải thiện nhưng chưa sát mặt đất") —
-      // dùng bảng hiệu chuẩn thật (groundCalibRef, dựng từ depth map + ground mask thật của ảnh) thay vì
-      // công thức horizonY xấp xỉ chung khi có đủ dữ liệu — xem depthToY2DResolved ở đầu file.
-      // SỬA LẦN 4 (cùng lý do offset xoay ở trên) — dùng group.position.x/z (đã trừ đúng offset xoay) thay
-      // vì obj.position.x/z thẳng, nếu không toạ độ 2D sẽ lệch theo đúng hướng offset khi nhân vật nghiêng.
-      const x = Math.min(1, Math.max(0, group.position.x / 5 + 0.5));
-      const depth = Math.min(5, Math.max(0, -group.position.z));
-      const y = depthToY2DResolved(depth, groundCalibRef.current, horizonYRef.current, 5);
-      onCharacterMove(url, { x, y });
+      // SỬA (phản hồi thật user, gửi video quay màn hình: "khi kéo nhân vật nam, nhân vật nữ trong thế
+      // ngồi bị nhảy lên" — xem ghi chú đầy đủ ở "dragging-changed" phía trên VÀ ở hàm
+      // reportCharacterOrCameraMove) — ĐÃ BỎ HẲN 3 lời gọi state cha (onCharacterElevate/reportTransform/
+      // onCharacterMove) từng nằm ở đây, gọi LIÊN TỤC mỗi khung hình trong lúc kéo — nguyên nhân kích hoạt
+      // effect "Dựng lại mannequin" lặp lại khiến nhân vật khác (đang có dáng tuỳ chỉnh như "ngồi") hiện
+      // tạm bind-pose 1 khung hình. objectChange giờ CHỈ còn di chuyển Three.js THẬT (rẻ, mượt, thấy ngay
+      // trong lúc kéo) — việc báo lên state cha dời hẳn sang "dragging-changed" lúc buông chuột.
       // SỬA (phản hồi thật user: "làm thêm nút gộp nhân vật... muốn gộp 2 nhân vật lại với nhau" — di
       // chuyển CÙNG NHAU như 1 khối) — kéo gizmo của 1 người trong nhóm (characters[].groupId) thì CỘNG
       // THÊM đúng độ dịch chuyển world (dx/dz/dy vừa tính ở group.position so với lần objectChange TRƯỚC —
       // dùng groupDragPrevRef để nhớ, vì objectChange gọi liên tục mỗi khung kéo, không phải 1 lần) cho
-      // group THẬT của từng người còn lại cùng nhóm, rồi báo lại state cha y hệt người đang kéo.
+      // group THẬT của từng người còn lại cùng nhóm — CHỈ di chuyển Three.js (báo state cha đã dời sang
+      // "dragging-changed", xem ghi chú trên).
       const prev = groupDragPrevRef.current;
       if (prev && prev.url === url) {
         const dx = group.position.x - prev.x;
@@ -2399,15 +2733,6 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
             og.position.x += dx;
             og.position.z += dz;
             og.position.y += dy;
-            // onCharacterElevate/onCharacterMove no-op an toàn nếu otherId là camera (cha chỉ setCharacters
-            // theo url khớp, không khớp thì giữ nguyên mảng — cùng cách camera id vẫn được truyền qua các
-            // callback này ở chỗ khác trong file) — không cần tách nhánh riêng cho camera: vị trí thật đã
-            // cập nhật trực tiếp trên og.position (= nguồn sự thật duy nhất của camera, không qua state cha).
-            onCharacterElevate?.(otherId, og.position.y);
-            const ox = Math.min(1, Math.max(0, og.position.x / 5 + 0.5));
-            const odepth = Math.min(5, Math.max(0, -og.position.z));
-            const oy = depthToY2DResolved(odepth, groundCalibRef.current, horizonYRef.current, 5);
-            onCharacterMove(otherId, { x: ox, y: oy });
           }
         }
       }
@@ -2420,7 +2745,21 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       // (delta dùng CHUNG 1 THREE.Clock cho mọi mixer, không tạo Clock riêng từng nhân vật — tránh trôi
       // lệch nhịp giữa các nhân vật đang chạy animation khác nhau cùng lúc).
       const motionDelta = motionClockRef.current.getDelta();
-      motionMixersRef.current.forEach((entry) => entry.mixer.update(motionDelta));
+      // SỬA (phản hồi thật user, gửi video quay màn hình: "khi nhân vật đang trong tư thế ngồi chọn motion
+      // thì đứng lên" — xác nhận qua tách khung hình: KHÔNG phải do syncIKHandlesToCurrentPose (chỉ ĐỌC vị
+      // trí, không đụng bone) — gốc lỗi thật là setCharacterMotion(url, null) gọi prevAction?.fadeOut(0.2)
+      // để dừng Motion "Ngồi" khi vào chế độ chỉnh dáng IK: three.js AnimationMixer, hễ TỔNG trọng số
+      // (weight) của mọi action đang áp vào 1 bone giảm xuống dưới 1 (đúng lúc đang fade-out), sẽ tự ĐIỀN
+      // PHẦN TRỌNG SỐ CÒN THIẾU bằng giá trị BIND POSE gốc (tư thế đứng mặc định lúc model chưa chạy
+      // animation nào) — nghĩa là trong SUỐT 0.2 giây fade, nhân vật tự trôi dần từ tư thế ngồi NGƯỢC VỀ
+      // tư thế đứng, bất kể quả cầu IK đã đồng bộ đúng đến đâu lúc bắt đầu vào chế độ chỉnh. Fix: BỎ QUA
+      // hẳn việc update() mixer của ĐÚNG nhân vật đang ở chế độ chỉnh dáng IK (poseEditCharacterUrlRef) —
+      // đóng băng NGUYÊN khung xương tại đúng khung hình cuối cùng trước khi fade kịp kéo lệch đi, để chỉnh
+      // dáng tay/chân tiếp tục ĐÚNG trên nền tư thế Motion đã áp (vd "Ngồi"), không bị kéo tuột về đứng.
+      motionMixersRef.current.forEach((entry, characterUrl) => {
+        if (characterUrl === poseEditCharacterUrlRef.current || frozenPoseUrlsRef.current.has(characterUrl)) return;
+        entry.mixer.update(motionDelta);
+      });
       updateCamera();
       updateMoveMidHandlesFollow();
       updatePathMoveMidHandlesFollow();
@@ -2449,10 +2788,17 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       // là đã lỗi thời) — trông như ảnh "bị kẹt". Khi không có camera nào đang chọn, vẫn tiếp tục đồng bộ từ
       // 1 camera BẤT KỲ còn tồn tại trong cảnh (camera đầu tiên tìm thấy) để ảnh preview luôn LIVE đúng thực
       // tế hiện tại thay vì đứng im theo lần chọn cũ.
+      // SỬA (phản hồi thật user: "bàn chưa trong suốt" — xác nhận qua đọc lại code: playCameraMove/Orbit/
+      // CutTo đều fallback về camera CUỐI CÙNG (cams[cams.length-1]) khi chưa chọn camera nào, nhưng chỗ
+      // này lại fallback về camera ĐẦU TIÊN (.find) — sau nhiều lượt bấm "Tạo" để lại nhiều camera cũ trong
+      // cảnh (mỗi lần "camera" tĩnh đều tạo MỚI, không dọn cái cũ), 2 chỗ chọn ra 2 camera KHÁC NHAU: orbit
+      // chạy trên camera mới nhất, còn updatePropFadeNearCamera lại kiểm tra vị trí camera CŨ đứng yên —
+      // không bao giờ phát hiện đúng va chạm thật. Đổi sang CÙNG quy ước "camera cuối cùng" cho nhất quán.
+      const camsInScene = scene.children.filter((c) => c.userData.isCameraObject === true);
       const previewSource =
         attached && attached.userData.isCameraObject === true
           ? attached
-          : (scene.children.find((c) => c.userData.isCameraObject === true) as THREE.Group | undefined);
+          : (camsInScene[camsInScene.length - 1] as THREE.Group | undefined);
       if (previewSource) {
         syncPreviewCamFrom(previewSource);
       }
@@ -2485,6 +2831,12 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setClearColor(0x0b1220, 1);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // SỬA (phản hồi thật user: "trong camera chưa có bóng chỉ có trong 3d" — ô "Camera preview" (và
+    // "Enter camera view") dùng RIÊNG renderer này (khác hẳn renderer chính của khung 3D lớn, xem effect
+    // dựng scene ở trên) — shadowMap là thuộc tính CỦA TỪNG renderer, không chia sẻ được, nên dù đèn/
+    // nhân vật đã bật castShadow, renderer riêng này vẫn phải tự bật lại shadowMap mới đổ bóng được.
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     mount.appendChild(renderer.domElement);
     const resize = () => {
       const w = mount.clientWidth || 1;
@@ -2988,6 +3340,24 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       // gặp nhiều lần với pathFacing/preFacingRotationY/pathLocked trước đây trong file này.
       const oldArmPoseSnapshots = new Map<string, Record<string, [number, number, number, number]>>();
       for (const [url, entry] of characterIKRef.current) oldArmPoseSnapshots.set(url, snapshotPoseBones(entry));
+      // SỬA (lỗi thật phản hồi user, video: "chọn ngồi, chỉnh thêm dáng ở Motions, sau đó chọn moto, khi
+      // moto xuất hiện thì nhân vật bị nâng lên khỏi mặt đất") — root cause: oldArmPoseSnapshots (ngay trên)
+      // CHỈ chụp quaternion của tay/chân/ngón/spine/neck (xem snapshotPoseBones), KHÔNG BAO GIỜ đụng tới
+      // xương gốc "Hips" — mà clip "Ngồi" hạ thấp người xuống bằng cách DỊCH CHUYỂN (position, không chỉ
+      // xoay) chính xương Hips này xuống thấp (root motion). Thêm 1 nhân vật/prop MỚI vào cảnh (addCharacter)
+      // chỉ đơn giản setCharacters([...prev, mới]) nhưng vẫn đổi reference `characters` → kích hoạt NGUYÊN effect
+      // "Dựng lại mannequin" này cho MỌI nhân vật đã có, kể cả Nam đang đóng băng dáng Ngồi+IK — skeleton MỚI
+      // dựng ở bind pose (Hips đứng thẳng, CHƯA hạ xuống), oldArmPoseSnapshots chỉ khôi phục lại góc xoay
+      // tay/chân (đã bị kéo dạng ra) nhưng KHÔNG khôi phục vị trí Hips đã hạ thấp → hông ở ĐÚNG độ cao ĐỨNG
+      // trong khi chân lại xoay theo tư thế NGỒI/dạng rộng bên dưới — nhìn như bị nhấc bổng khỏi mặt đất.
+      // Chụp THÊM vị trí + góc xoay của riêng xương Hips (tìm theo tên, các rig Mixamo đặt tên khác nhau)
+      // ngay tại đây, khôi phục lại cùng lúc với oldArmPoseSnapshots bên dưới.
+      const HIPS_BONE_NAMES = ["Hips", "mixamorigHips", "mixamorig:Hips"];
+      const oldHipsSnapshots = new Map<string, { position: THREE.Vector3; quaternion: THREE.Quaternion }>();
+      for (const [url, entry] of characterIKRef.current) {
+        const hips = entry.mesh.skeleton.bones.find((b) => HIPS_BONE_NAMES.includes(b.name));
+        if (hips) oldHipsSnapshots.set(url, { position: hips.position.clone(), quaternion: hips.quaternion.clone() });
+      }
       characterIKRef.current.clear();
       ikHandleMeshesRef.current = [];
       old.forEach((c) => sc.remove(c));
@@ -3098,6 +3468,18 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
         // gốc trong world space, chân luôn chạm sàn dù co giãn cỡ nào.
         model.position.y = scaleY !== 0 ? meta.groundOffset / scaleY : meta.groundOffset;
         group.add(model);
+        // SỬA (phản hồi thật user: "mình muốn có bóng nhân vật trên 3D thì phải làm đèn đúng không" —
+        // "có") — bật đổ bóng (castShadow) cho mọi mesh của nhân vật, để dirLight.castShadow (bật ở effect
+        // dựng renderer/scene phía trên) có vật thể để đổ bóng xuống shadowCatcher (sàn nhận bóng riêng).
+        // receiveShadow=true thêm để nhân vật tự nhận bóng từ chính mình (vd tay che lên thân), không bắt
+        // buộc nhưng rẻ ở quy mô vài nhân vật.
+        model.traverse((child) => {
+          const mesh = child as THREE.Mesh;
+          if (mesh.isMesh) {
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+          }
+        });
 
         // SỬA (phản hồi thật user: "kéo tay nhân vật tới 1 toạ độ, cánh tay tự uốn theo") — dựng 2 chuỗi
         // IK (trái/phải) cho ĐÚNG bản sao skeleton này — null nếu model này không có đúng tên khớp tay
@@ -3143,6 +3525,17 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
             // oldArmPoseSnapshots ở đầu effect) — tránh "giật về" bind pose mỗi khi characters đổi vì lý
             // do KHÔNG liên quan (vd thêm 1 nhân vật khác, đổi màu áo...). snapshotPoseBones/applyPoseBones
             // đọc theo TÊN bone nên tự động bao gồm cả 4 chuỗi (tay+chân), không cần tách riêng.
+            // SỬA (xem ghi chú đầy đủ ở oldHipsSnapshots lúc chụp, đầu effect) — khôi phục LUÔN vị trí +
+            // góc xoay xương Hips TRƯỚC khi áp lại oldArmPoseSnapshots bên dưới — thiếu bước này, hông vẫn
+            // ở độ cao bind-pose (đứng) trong khi tay/chân đã xoay theo dáng Ngồi/IK, nhìn như nhấc bổng.
+            const oldHips = oldHipsSnapshots.get(ch.url);
+            if (oldHips) {
+              const hips = mesh.skeleton.bones.find((b) => HIPS_BONE_NAMES.includes(b.name));
+              if (hips) {
+                hips.position.copy(oldHips.position);
+                hips.quaternion.copy(oldHips.quaternion);
+              }
+            }
             const oldSnap = oldArmPoseSnapshots.get(ch.url);
             if (oldSnap) {
               applyPoseBones(mesh, oldSnap);
@@ -3259,7 +3652,23 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
             // động tác sẽ "giật lùi" về đầu clip (frame 0) mỗi lần dựng lại, dù không còn đứng khựng hẳn
             // nữa (đã khớp lại action ở trên) — rất dễ nhận ra với clip dài như "Đi bộ"/"Chạy".
             const restoredAction = motionMixersRef.current.get(ch.url)?.action;
-            if (restoredAction && oldMixerEntry.action) restoredAction.time = oldMixerEntry.action.time;
+            if (restoredAction && oldMixerEntry.action) {
+              restoredAction.time = oldMixerEntry.action.time;
+              // SỬA (phản hồi thật user, gửi video quay màn hình: "khi kéo nhân vật đang trong tư thế
+              // ngồi bị nhảy lên rồi lại hạ xuống" — làm rõ lại: KHÔNG phải đổi hẳn sang dáng đứng, mà
+              // TOÀN BỘ cơ thể bật lên cao rồi hạ xuống đúng vị trí, đúng lúc THẢ CHUỘT sau khi kéo —
+              // setCharacterMotion ở trên (restart action CŨ trên mixer MỚI, vì mixer MỚI = action=null,
+              // không phải "sameAction") đi vào nhánh fadeIn(0.2): suốt 0.2 giây đó, action mới chỉ có
+              // weight tăng dần 0->1 — three.js AnimationMixer, khi TỔNG weight 1 khớp < 1, tự ĐIỀN phần
+              // thiếu bằng giá trị BIND POSE gốc (tư thế đứng mặc định) — trộn lẫn dáng ngồi (đã seek đúng
+              // frame) với dáng đứng theo đúng tỉ lệ weight đang tăng dần, đúng hiệu ứng "nảy lên rồi hạ
+              // xuống" quan sát được. Hủy NGAY lịch fade (stopFading) rồi set thẳng weight=1 — đây là
+              // KHÔI PHỤC lại ĐÚNG động tác đang phát dở (không phải chuyển sang 1 động tác mới cần
+              // crossfade mượt), nên phải tiếp tục ở TRỌNG SỐ ĐẦY ĐỦ ngay lập tức, không cần/không nên
+              // fade lại từ đầu.
+              restoredAction.stopFading();
+              restoredAction.setEffectiveWeight(1);
+            }
           }
         } else {
           motionMixersRef.current.delete(ch.url);
@@ -3351,6 +3760,13 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
           sc.add(labelSprite);
         }
       }
+
+      // THÊM (gắn phụ kiện vào xương — xem ghi chú đầy đủ ở propAttachmentsRef lúc khai báo) — MỌI nhân
+      // vật/đồ vật vừa dựng lại xong (kể cả Group của đồ vật đang gắn, vừa bị xoá+tạo mới ở trên) — gắn
+      // LẠI ngay bây giờ cho đồ vật nào đang nằm trong propAttachmentsRef, nếu không đồ vật đó sẽ vẫn là
+      // con trực tiếp của `sc` (world space), KHÔNG theo đúng tư thế nhân vật nữa.
+      sc.updateMatrixWorld(true);
+      reapplyPropAttachments();
 
       // SỬA LẠI (phản hồi thật user: "mũi tên hiện ra rồi biến mất, không di chuyển được") — bản DEBUG
       // trước đây gỡ gizmo HOÀN TOÀN mỗi khi effect này chạy, mà `characters` là mảng MỚI (object mới)
@@ -3468,6 +3884,20 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     const flatOutline = buildEdgeOutline(flatGeo.getAttribute("position").array as Float32Array, 24, 20);
     flatOutline.userData.isLocationBlock = true;
     scene.add(flatOutline);
+    // SỬA (phản hồi thật user: "mình muốn có bóng nhân vật trên 3D thì phải làm đèn đúng không" — "có")
+    // — sàn chính (flatSolid) CỐ Ý dùng MeshBasicMaterial (unlit) để tránh lỗi "sáng chỗ tối" đã sửa
+    // trước đây — vật liệu unlit KHÔNG nhận bóng được dù bật shadowMap. Thay vì đổi lại sàn chính (sẽ
+    // tái phát lỗi cũ), thêm 1 mặt phẳng RIÊNG, cùng hình dạng phối cảnh (dùng chung flatGeo), đặt NGAY
+    // TRÊN mọi lớp khác (y=0.014, trên groundTexture y=0.01) với ShadowMaterial — vật liệu ĐẶC BIỆT của
+    // Three.js chỉ vẽ phần có bóng đổ lên (mờ đen), trong suốt hoàn toàn ở chỗ không có bóng — không góp
+    // phần gây lệch sáng/tối như MeshStandardMaterial đã gặp lỗi trước.
+    // SỬA (test thật trên trình duyệt: opacity 0.35 ban đầu gần như vô hình trên nền sàn tối #1f2937 —
+    // tăng lên 0.45, đủ rõ để thấy bóng đổ mà không quá gắt/giả tạo).
+    const shadowCatcher = new THREE.Mesh(flatGeo.clone(), new THREE.ShadowMaterial({ opacity: 0.45 }));
+    shadowCatcher.position.y = 0.014;
+    shadowCatcher.receiveShadow = true;
+    shadowCatcher.userData.isLocationBlock = true;
+    scene.add(shadowCatcher);
     forceRerender((n) => n + 1);
   }, [groundCalib, horizonY]);
 
@@ -3722,7 +4152,9 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   // SỬA (nhiều path) — báo lên cha TOÀN BỘ danh sách path hiện có (id + tên "Path N") mỗi khi path được
   // tạo/xoá, cho panel sidebar vẽ list chọn/xoá (xem onPathListChange).
   function reportPathList() {
-    onPathListChange?.(Array.from(pathsRef.current.values()).map((p) => ({ id: p.id, name: p.name, targetUrl: p.targetUrl })));
+    onPathListChange?.(
+      Array.from(pathsRef.current.values()).map((p) => ({ id: p.id, name: p.name, targetUrl: p.targetUrl, secondaryTargetUrls: p.secondaryTargetUrls }))
+    );
   }
   // Tạo 1 path MỚI hoàn toàn trống (không có điểm nào), thêm vào pathsRef, trả về id — thay cho hành vi cũ
   // "xoá path cũ, dùng lại 1 slot toàn cục duy nhất" (xem togglePathMode).
@@ -3736,6 +4168,7 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       group: null,
       transform: { rotationX: 0, rotationY: 0, rotationZ: 0, scaleX: 1, scaleY: 1, scaleZ: 1 },
       targetUrl: null,
+      secondaryTargetUrls: [],
     };
     pathsRef.current.set(id, path);
     reportPathList();
@@ -3790,6 +4223,34 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       activePathIdRef.current = null;
     }
     deletePathInternal(id);
+  }
+  // THÊM (user hỏi tiếp "làm nhân bản path và props" sau khi đã có Nhân bản nhân vật) — Nhân bản 1 path:
+  // chỉ copy HÌNH DẠNG thật (path.points, toạ độ world tuyệt đối), lệch nhẹ sang 1 bên để không chồng khít
+  // lên path gốc. KHÔNG copy targetUrl/secondaryTargetUrls (nhân vật/camera đã gán đi path gốc) — nếu copy,
+  // 2 path sẽ cùng tranh nhau điều khiển vị trí CÙNG 1 nhân vật đó (seekPathMotion/updatePathAnimation chạy
+  // cho CẢ 2 path, "đua" ghi đè group.position lẫn nhau mỗi khung hình) — path mới nhân bản ra luôn ở
+  // trạng thái "trống", tự gán đích lại nếu muốn. transform (rotationX/Y/Z, scaleX/Y/Z) CHỈ là sổ cộng dồn
+  // nội bộ cho thao tác gõ số (xem setPathTransform, không phải transform ba chiều thật áp lên group) nên
+  // reset về mặc định {0,0,0,1,1,1} giống hệt createNewPath(), không copy từ path gốc.
+  function duplicatePathById(id: string): string | null {
+    const source = pathsRef.current.get(id);
+    if (!source || source.points.length === 0) return null;
+    pathCounterRef.current += 1;
+    const newId = `path-${pathCounterRef.current}`;
+    const offset = new THREE.Vector3(0.5, 0, 0.5);
+    const newPath: PathState = {
+      id: newId,
+      name: `Path ${pathCounterRef.current}`,
+      points: source.points.map((p) => p.clone().add(offset)),
+      group: null,
+      transform: { rotationX: 0, rotationY: 0, rotationZ: 0, scaleX: 1, scaleY: 1, scaleZ: 1 },
+      targetUrl: null,
+      secondaryTargetUrls: [],
+    };
+    pathsRef.current.set(newId, newPath);
+    rebuildPathVisual(newId);
+    reportPathList();
+    return newId;
   }
   // SỬA (phản hồi thật user: "... nó cũng sáng lên và tay cầm di chuyển cũng hiện lên, lúc này ta có thể
   // di chuyển") — path đã LƯU, bấm trúng bất kỳ đâu trên đường (không phải đang vẽ/editing từng điểm) thì
@@ -3891,6 +4352,10 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       for (const p of pathsRef.current.values()) {
         if (p.id !== pathId && p.targetUrl === targetId) p.targetUrl = null;
       }
+      // SỬA (gán nhiều đích) — nếu targetId vừa được gán làm đích CHÍNH của path NÀY mà trước đó đang là
+      // đích PHỤ của chính path này thì gỡ khỏi danh sách phụ (tránh trùng/mâu thuẫn — xem
+      // addPathSecondaryTarget).
+      path.secondaryTargetUrls = path.secondaryTargetUrls.filter((u) => u !== targetId);
     }
     path.targetUrl = targetId;
     if (pathId === selectedPathIdRef.current) onPathTargetChange?.(targetId);
@@ -3906,6 +4371,15 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     const startPoint = points[0];
     const charGroup = findCharacterGroupByUrl(id);
     if (charGroup) {
+      // SỬA (phản hồi thật user: "khi đã gộp các vật thể hay nhân vật với nhau sau đó gắn vào path thì
+      // vật thể đã bị tách ra, chức năng gộp bị mất" — gán 1 người trong nhóm "gộp" (characters[].groupId)
+      // làm đích path trước đây CHỈ dịch chuyển ĐÚNG người đó về điểm đầu path, không đụng gì tới các
+      // thành viên còn lại trong nhóm — trông như nhóm bị "xé" ra làm 2 nơi. Lưu vị trí CŨ trước khi
+      // snap, để tính đúng ĐỘ DỊCH CHUYỂN rồi cộng THÊM vào mọi thành viên khác cùng nhóm (y hệt cách
+      // kéo gizmo của 1 người trong nhóm đã làm ở transformControls "objectChange" — xem groupDragPrevRef),
+      // giữ nguyên vị trí TƯƠNG ĐỐI giữa các thành viên khi 1 người bị path "hút" đi.
+      const oldCharPos = charGroup.position.clone();
+      const oldCharRotY = charGroup.rotation.y;
       charGroup.position.copy(startPoint);
       const facing = (charGroup.userData.pathFacing as "path" | "original" | undefined) ?? "path";
       // SỬA (phản hồi thật user: "Original nhân vật không trả về ban đầu") — CHỤP LẠI (snapshot) đúng
@@ -3950,10 +4424,18 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
         const y = depthToY2DResolved(depth, groundCalibRef.current, horizonYRef.current, 5);
         onCharacterMove(id, { x, y });
       }
+      // SỬA (cùng lý do trên, nay XOAY CẢ góc nữa — xem ghi chú đầy đủ ở propagateGroupMove) — dùng chung
+      // đúng 1 hàm propagateGroupMove (orbit vị trí QUANH đích chính + cộng dồn góc xoay) cho mọi thành
+      // viên khác cùng nhóm "gộp", thay vì tự cộng delta vị trí thuần tại đây như trước — nếu không, thành
+      // viên bị kéo theo (vd nhân vật ngồi trên xe) sẽ giữ NGUYÊN góc xoay cũ trong khi xe đã xoay theo
+      // facing="path", lệch hẳn khỏi yên xe.
+      propagateGroupMove(id, charGroup, oldCharPos, true, oldCharRotY);
       return;
     }
     const camGroup = findCameraGroup(id);
     if (camGroup) {
+      const oldCamPos = camGroup.position.clone();
+      const oldCamRotY = camGroup.rotation.y;
       camGroup.position.copy(startPoint);
       const facing = (camGroup.userData.pathFacing as "path" | "original" | undefined) ?? "path";
       // SỬA (phản hồi thật user: "Original nhân vật không trả về ban đầu", áp dụng tương tự cho camera) —
@@ -3992,7 +4474,34 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       if (attachedGroupRef.current === camGroup) attachTranslateHandle(camGroup);
       syncPreviewCamFrom(camGroup);
       reportCameraTransform(camGroup);
+      // SỬA (cùng lý do ở nhánh nhân vật phía trên, nay XOAY CẢ góc nữa) — camera cũng có thể là thành viên
+      // 1 nhóm "gộp", gán camera này làm đích path cũng phải kéo theo (dịch chuyển + xoay quanh camera) mọi
+      // thành viên khác cùng nhóm — dùng chung propagateGroupMove, lấy rotDelta từ ĐÚNG thành phần Y đã đổi
+      // (camGroup.rotation.y sau orientCameraGroupAt), dù rotation camera còn có X/Z (nghiêng/ngẩng) không
+      // orbit theo — nhất quán với applyRingDrag vốn cũng chỉ orbit nhóm theo trục Y.
+      propagateGroupMove(id, camGroup, oldCamPos, true, oldCamRotY);
     }
+  }
+  // SỬA (phản hồi thật user: "1 path cho phép gán nhiều đích cùng lúc" — xác nhận qua chat) — thêm/bớt 1
+  // "đích phụ" (secondaryTargetUrls) vào path này — KHÔNG đụng gì tới đích chính (targetUrl) hay bất kỳ
+  // hành vi lock-to-path/snap-điểm-đầu/facing nào (những thứ đó vẫn CHỈ áp dụng cho targetUrl, xem
+  // setPathTarget) — đích phụ chỉ đơn giản ĐƯỢC ĐI DỌC path khi Play/scrub (xem updatePathAnimation/
+  // setPathPlaybackActive/seekPathMotion, đã sửa để lặp qua CẢ targetUrl LẪN secondaryTargetUrls). 1 nhân
+  // vật/camera KHÔNG được vừa là đích chính CỦA path này VỪA là đích phụ (trùng, vô nghĩa) — cũng không cho
+  // làm đích phụ nếu ĐANG là đích CHÍNH của path này (phải bỏ đích chính trước, qua dropdown "Select
+  // target") — nhưng CHO PHÉP làm đích phụ dù đang là đích chính/phụ của 1 path KHÁC (khác hẳn đích chính:
+  // 1 path 1 đích chính, nhưng 1 nhân vật có thể đi phụ trên NHIỀU path cùng lúc nếu muốn).
+  function addPathSecondaryTarget(pathId: string, characterUrl: string) {
+    const path = pathsRef.current.get(pathId);
+    if (!path || path.targetUrl === characterUrl || path.secondaryTargetUrls.includes(characterUrl)) return;
+    path.secondaryTargetUrls = [...path.secondaryTargetUrls, characterUrl];
+    reportPathList();
+  }
+  function removePathSecondaryTarget(pathId: string, characterUrl: string) {
+    const path = pathsRef.current.get(pathId);
+    if (!path) return;
+    path.secondaryTargetUrls = path.secondaryTargetUrls.filter((u) => u !== characterUrl);
+    reportPathList();
   }
   // SỬA (phản hồi thật user, "Facing: Path/Original") — đổi chế độ xoay mặt khi đứng trên path, dùng
   // CHUNG 1 id cho cả nhân vật/camera giống hệt setPathTarget (xem ghi chú ở đó) — chỉ đổi cờ lưu trong
@@ -4287,11 +4796,20 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     if (path.points.length > 0) selectWholePath(id);
     else deletePathInternal(id);
   }
+  // SỬA (gán nhiều đích — "1 path cho phép gán nhiều đích cùng lúc") — pathAnimRef giờ đánh khoá theo
+  // `${pathId}:${url}` thay vì chỉ `pathId`, vì 1 path giờ có thể có NHIỀU walker (1 đích chính +
+  // secondaryTargetUrls) cùng đi lúc, mỗi walker cần elapsedMs/playing RIÊNG (người phụ có thể đang đi dở
+  // trong khi người chính đã Dừng, v.v.) — animKey tách riêng để mọi chỗ gọi get/set/forEach đều dùng ĐÚNG
+  // 1 công thức, không lặp lại rải rác.
+  function pathAnimKey(pathId: string, url: string) {
+    return `${pathId}:${url}`;
+  }
   function startPathAnimation(pathId: string, group: THREE.Group, url: string, points: THREE.Vector3[]) {
     // SỬA (phản hồi thật user: "hãy làm chức năng di chuyển trên path") — Phát lại 1 path ĐANG tồn tại
     // entry (đã Dừng giữa chừng) chỉ cần bật lại `playing`, giữ nguyên elapsedMs để đi tiếp đúng chỗ đang
     // dở, không bắt đầu lại từ điểm đầu.
-    const existing = pathAnimRef.current.get(pathId);
+    const key = pathAnimKey(pathId, url);
+    const existing = pathAnimRef.current.get(key);
     if (existing) {
       existing.playing = true;
       return;
@@ -4303,7 +4821,7 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     const total = cumulative[cumulative.length - 1];
     if (total < 0.001) return;
     const PATH_SPEED = 1.5; // world unit/giây — tốc độ đi bộ demo, không cần chính xác tuyệt đối
-    pathAnimRef.current.set(pathId, {
+    pathAnimRef.current.set(key, {
       playing: true,
       group,
       url,
@@ -4314,11 +4832,12 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       duration: (total / PATH_SPEED) * 1000,
     });
   }
-  // Bật/tắt TOÀN BỘ path đã gán đích (targetUrl) — nối với nút Play animation/Timeline ở component cha
-  // (ThreeDBuilderClient), không còn tự chạy ngay lúc Save như bản nháp cũ. play=true: dựng curve Catmull-
-  // Rom (centripetal, cùng cách lấy mẫu dày với rebuildPathVisual để nhân vật đi KHÔNG cắt góc ở chỗ bẻ
-  // cua) cho mỗi path có targetUrl hợp lệ + còn nhân vật/camera thật trong scene, rồi startPathAnimation.
-  // play=false: chỉ TẠM DỪNG (giữ nguyên elapsedMs) — xem ghi chú đầy đủ ở pathAnimRef.
+  // Bật/tắt TOÀN BỘ path đã gán đích (targetUrl + secondaryTargetUrls) — nối với nút Play animation/
+  // Timeline ở component cha (ThreeDBuilderClient), không còn tự chạy ngay lúc Save như bản nháp cũ.
+  // play=true: dựng curve Catmull-Rom (centripetal, cùng cách lấy mẫu dày với rebuildPathVisual để nhân
+  // vật đi KHÔNG cắt góc ở chỗ bẻ cua) cho mỗi path có ÍT NHẤT 1 đích hợp lệ + còn nhân vật/camera thật
+  // trong scene, rồi startPathAnimation CHO TỪNG walker (đích chính lẫn đích phụ, mỗi người 1 entry riêng
+  // trong pathAnimRef — xem pathAnimKey). play=false: chỉ TẠM DỪNG (giữ nguyên elapsedMs) — xem pathAnimRef.
   function setPathPlaybackActive(play: boolean) {
     if (!play) {
       pathAnimRef.current.forEach((anim) => {
@@ -4327,13 +4846,16 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       return;
     }
     pathsRef.current.forEach((path) => {
-      if (!path.targetUrl || path.points.length < 2) return;
-      const group = findCharacterGroupByUrl(path.targetUrl) ?? findCameraGroup(path.targetUrl);
-      if (!group) return;
-      const CURVE_SAMPLES_PER_SEGMENT = 16;
-      const curve = new THREE.CatmullRomCurve3(path.points, false, "centripetal");
-      const curvePoints = curve.getPoints((path.points.length - 1) * CURVE_SAMPLES_PER_SEGMENT);
-      startPathAnimation(path.id, group, path.targetUrl, curvePoints);
+      if (path.points.length < 2) return;
+      const allTargets = [path.targetUrl, ...path.secondaryTargetUrls].filter((u): u is string => !!u);
+      for (const targetUrl of allTargets) {
+        const group = findCharacterGroupByUrl(targetUrl) ?? findCameraGroup(targetUrl);
+        if (!group) continue;
+        const CURVE_SAMPLES_PER_SEGMENT = 16;
+        const curve = new THREE.CatmullRomCurve3(path.points, false, "centripetal");
+        const curvePoints = curve.getPoints((path.points.length - 1) * CURVE_SAMPLES_PER_SEGMENT);
+        startPathAnimation(path.id, group, targetUrl, curvePoints);
+      }
     });
   }
   // SỬA (phản hồi thật user: "có" — nối pill "Path walk" trên timeline với playhead, y hệt seekCharacterMotion
@@ -4346,7 +4868,9 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   // chế cùng đọc/ghi 1 entry gây xung đột trạng thái playing/elapsedMs.
   function seekPathMotion(characterUrl: string, timeInRangeS: number, durationS: number) {
     pathsRef.current.forEach((path) => {
-      if (path.targetUrl !== characterUrl || path.points.length < 2) return;
+      // SỬA (gán nhiều đích) — characterUrl có thể là đích CHÍNH HOẶC 1 trong các đích PHỤ của path này.
+      const isTarget = path.targetUrl === characterUrl || path.secondaryTargetUrls.includes(characterUrl);
+      if (!isTarget || path.points.length < 2) return;
       const group = findCharacterGroupByUrl(characterUrl) ?? findCameraGroup(characterUrl);
       if (!group) return;
       const CURVE_SAMPLES_PER_SEGMENT = 16;
@@ -4368,12 +4892,15 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       const segT = segLen > 0.0001 ? (dist - segStart) / segLen : 0;
       const p0 = curvePoints[segIndex];
       const p1 = curvePoints[segIndex + 1] ?? p0;
+      const oldPos = group.position.clone();
+      const oldRotY = group.rotation.y;
       group.position.lerpVectors(p0, p1, segT);
       const dir = new THREE.Vector3().subVectors(p1, p0);
       const facing = (group.userData.pathFacing as "path" | "original" | undefined) ?? "path";
       if (facing === "path" && dir.lengthSq() > 0.0001) group.rotation.y = Math.atan2(dir.x, dir.z);
       if (attachedGroupRef.current === group) attachTranslateHandle(group);
       reportTransform(group, characterUrl);
+      propagateGroupMove(characterUrl, group, oldPos, false, oldRotY);
     });
   }
   // Chạy mỗi khung hình (gọi trong loop() render chính, truyền motionDelta giây — CÙNG delta dùng cho
@@ -4384,7 +4911,9 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   // dựng lại mannequin lần sau, rồi xoá hẳn entry (Phát lại path đó sau này sẽ đi lại từ điểm đầu).
   function updatePathAnimation(deltaSeconds: number) {
     if (pathAnimRef.current.size === 0) return;
-    pathAnimRef.current.forEach((anim, pathId) => {
+    // SỬA (gán nhiều đích) — key giờ là `${pathId}:${url}` (xem pathAnimKey), không còn là pathId trần —
+    // .delete(key) bên dưới vẫn đúng vì chỉ cần khớp ĐÚNG key đã .set() lúc startPathAnimation.
+    pathAnimRef.current.forEach((anim, key) => {
       if (!anim.playing) return;
       anim.elapsedMs += deltaSeconds * 1000;
       const t = Math.min(1, anim.elapsedMs / anim.duration);
@@ -4397,6 +4926,8 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       const segT = segLen > 0.0001 ? (dist - segStart) / segLen : 0;
       const p0 = anim.points[segIndex];
       const p1 = anim.points[segIndex + 1] ?? p0;
+      const oldPos = anim.group.position.clone();
+      const oldRotY = anim.group.rotation.y;
       anim.group.position.lerpVectors(p0, p1, segT);
       // "original" thì giữ NGUYÊN rotation trong suốt animation, không đụng tới (xem ghi chú gốc đã có ở
       // setPathFacing) — chỉ "path" mới tự xoay theo hướng di chuyển mỗi khung hình.
@@ -4404,8 +4935,9 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       const facing = (anim.group.userData.pathFacing as "path" | "original" | undefined) ?? "path";
       if (facing === "path" && dir.lengthSq() > 0.0001) anim.group.rotation.y = Math.atan2(dir.x, dir.z);
       if (attachedGroupRef.current === anim.group) attachTranslateHandle(anim.group);
+      propagateGroupMove(anim.url, anim.group, oldPos, /* report */ t >= 1, oldRotY);
       if (t >= 1) {
-        pathAnimRef.current.delete(pathId);
+        pathAnimRef.current.delete(key);
         reportTransform(anim.group, anim.url);
         onCharacterElevate?.(anim.url, anim.group.position.y);
         if (onCharacterMove) {
@@ -4443,8 +4975,18 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     // nhau (model .glb này) toạ độ kiểm tra bị thu nhỏ sai lệch hoàn toàn so với hình thật hiển thị —
     // không bao giờ trúng. Đổi sang kiểm tra ray cắt hộp bao (Box3.setFromObject, tính đúng theo hình
     // hiển thị thật) thay vì raycast trực tiếp vào mesh.
+    // SỬA (phản hồi thật user: "bắt chuột hay bị bắt lộn giữa các vật thể" — vd nhân vật ngồi TRÊN xe, 2
+    // hộp bao chồng lấn nhau) — root cause: vòng lặp CŨ chỉ so sánh KHOẢNG CÁCH điểm giao cắt gần nhất
+    // (closestDist), mà hộp bao chỉ là XẤP XỈ hình chữ nhật (không phải hình khối thật), nên khi 1 vật to
+    // (vd xe, HORIZONTAL_HIT_SCALE=1 không thu hẹp) chồng lấn 1 vật nhỏ hơn ở bên trong/trên nó (vd người
+    // ngồi, đã bị thu hẹp 0.3), mặt TRƯỚC của hộp to đôi khi lại gần tia hơn mặt trước của hộp nhỏ dù mắt
+    // thường thấy vật nhỏ mới là thứ đang ở "phía trước" thật — bấm trúng người lại chọn nhầm xe. Đổi chiến
+    // lược: thu thập MỌI vật có tia cắt trúng hộp, ưu tiên chọn hộp có THỂ TÍCH NHỎ NHẤT (mục tiêu càng cụ
+    // thể/càng khít càng được ưu tiên hơn vật to bao quanh nó) — chỉ dùng khoảng cách làm tiêu chí phụ khi
+    // thể tích bằng nhau (hiếm khi xảy ra).
     let closest: THREE.Group | null = null;
     let closestDist = Infinity;
+    let closestVolume = Infinity;
     const box = new THREE.Box3();
     const point = new THREE.Vector3();
     const center = new THREE.Vector3();
@@ -4478,7 +5020,9 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       box.max.z = center.z + (size.z * HORIZONTAL_HIT_SCALE) / 2;
       if (raycasterRef.current.ray.intersectBox(box, point)) {
         const dist = raycasterRef.current.ray.origin.distanceTo(point);
-        if (dist < closestDist) {
+        const volume = Math.max(0, size.x * HORIZONTAL_HIT_SCALE) * Math.max(0, size.y) * Math.max(0, size.z * HORIZONTAL_HIT_SCALE);
+        if (volume < closestVolume || (volume === closestVolume && dist < closestDist)) {
+          closestVolume = volume;
           closestDist = dist;
           closest = group;
         }
@@ -4776,6 +5320,21 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       pathLocked: (group.userData.pathLocked as boolean | undefined) ?? true,
     });
   }
+  // SỬA (phản hồi thật user: "khi kéo nhân vật nam, nhân vật nữ trong thế ngồi bị nhảy lên" — xem ghi chú
+  // đầy đủ ở transformControls "dragging-changed") — gộp lại đúng 3 lời gọi state cha (onCharacterElevate/
+  // reportTransform/onCharacterMove) từng bị LẶP 3 NƠI khác nhau trong objectChange (nhân vật chính +
+  // thành viên nhóm) thành 1 hàm dùng chung, để chỉ gọi đúng 1 LẦN lúc buông chuột (dragging-changed,
+  // value=false) thay vì mỗi khung hình trong lúc kéo — tránh kích hoạt effect "Dựng lại mannequin" liên
+  // tục gây "nhảy" dáng tạm thời cho CÁC nhân vật khác trong cảnh.
+  function reportCharacterOrCameraMove(id: string, group: THREE.Group) {
+    onCharacterElevate?.(id, group.position.y);
+    reportTransform(group, id);
+    if (!onCharacterMove) return;
+    const x = Math.min(1, Math.max(0, group.position.x / 5 + 0.5));
+    const depth = Math.min(5, Math.max(0, -group.position.z));
+    const y = depthToY2DResolved(depth, groundCalibRef.current, horizonYRef.current, 5);
+    onCharacterMove(id, { x, y });
+  }
   // Báo Position (= centroid hiện tại)/Rotation/Scale lũy kế của path lên panel "Transform" bên cha — gọi
   // sau MỌI thao tác đổi hình path (move/scale drag, setPathTransform gõ số, selectWholePath lúc vừa
   // chọn) để panel luôn khớp số LIVE, cùng tinh thần reportTransform/reportCameraTransform ở trên.
@@ -4848,6 +5407,89 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       .map((c) => c.userData.characterUrl as string);
     return [...charIds, ...camIds];
   }
+  // SỬA (lỗi thật phát hiện qua video user gửi: "gộp nhân vật rồi gắn vào path thì vật thể bị tách ra" —
+  // lần 2, SAU khi đã sửa setPathTarget) — root cause THẬT SỰ nằm ở ĐÂY: thêm 1 nhân vật làm đích PHỤ
+  // (addPathSecondaryTarget) không tự di chuyển gì cả, nhưng useEffect seekSceneToTime bên component cha
+  // (ThreeDBuilderClient.tsx, dep pathList) LẬP TỨC gọi seekPathMotion cho đích đó để ghim vị trí theo
+  // playhead — và updatePathAnimation (chạy mỗi khung hình lúc Play) cũng set thẳng group.position như
+  // vậy cho CẢ đích chính lẫn đích phụ. Cả 2 hàm này trước đây chỉ di chuyển ĐÚNG group của riêng
+  // characterUrl, bỏ quên hoàn toàn các thành viên khác cùng groupId — khác hẳn setPathTarget (lúc GÁN
+  // đích chính lần đầu) đã propagate đúng, nên lỗi CHỈ xuất hiện khi path đã chạy/seek (Play, kéo
+  // timeline, hoặc thêm đích phụ — trường hợp trong video). Tách logic "tính delta rồi cộng dồn cho mọi
+  // thành viên khác trong nhóm" thành 1 hàm dùng chung, gọi lại ở cả seekPathMotion lẫn updatePathAnimation
+  // thay vì chỉ có ở setPathTarget.
+  // SỬA (lỗi thật phát hiện NGAY SAU lần sửa trên, qua video user gửi kế tiếp: 1 thành viên trong nhóm bay
+  // vọt lên trời/ra xa khỏi lưới, kèm lỗi console "Maximum update depth exceeded") — bản ĐẦU TIÊN của hàm
+  // này gọi reportCharacterOrCameraMove (= reportTransform + onCharacterElevate + onCharacterMove) cho
+  // thành viên BỊ KÉO THEO. onCharacterMove/onCharacterElevate ở ThreeDBuilderClient.tsx đều setCharacters
+  // (tạo mảng `characters` MỚI mỗi lần gọi, bất kể giá trị có đổi hay không) — mà `characters` lại nằm
+  // trong dependency array của chính useEffect gọi seekSceneToTime -> seekPathMotion (xem ghi chú ở
+  // seekSceneToTime). Kết quả: gọi seekPathMotion -> propagateGroupMove -> onCharacterMove -> setCharacters
+  // -> effect chạy lại -> seekPathMotion lại -> ... vòng lặp tự nuôi KHÔNG bị chặn bởi khung hình/setInterval
+  // nào cả (chạy nhanh hết mức React cho phép), mỗi vòng cộng dồn thêm delta vào vị trí -> nổ ra xa gần như
+  // tức thời. Đây là lý do code GỐC của seekPathMotion (trước khi có path này) chỉ gọi mỗi reportTransform
+  // cho CHÍNH đích đang seek, KHÔNG BAO GIỜ gọi onCharacterMove/onCharacterElevate — 2 hàm đó vốn chỉ an
+  // toàn gọi từ những nơi KHÔNG nằm trong effect phụ thuộc `characters` (vd dragging-changed, hàm này gọi
+  // từ updatePathAnimation thì an toàn vì đó là vòng lặp render, không phải effect). Giờ sửa đúng NHƯ VẬY:
+  // fullReport=false (mặc định, dùng trong seekPathMotion) chỉ gọi reportTransform (an toàn, chỉ set state
+  // UI cục bộ selectedTransform/selectedCameraTransform, KHÔNG đụng `characters`/`cameraList`) — mất đồng bộ
+  // elevationY/x,y chuẩn hoá của thành viên bị kéo theo cho tới lần "Dựng lại mannequin" kế tiếp, chấp nhận
+  // được, còn hơn vòng lặp vô hạn. fullReport=true (dùng trong updatePathAnimation, lúc t>=1 — ngoài effect,
+  // an toàn) thì báo đầy đủ như applyRingDrag/objectChange đã làm.
+  // SỬA (lỗi thật phát hiện qua video user gửi: "gộp xe moto với nhân vật thì nhân vật ngồi đúng hướng,
+  // sau khi gắn moto vào path thì nhân vật ngồi trên moto đã đổi hướng") — hàm này TRƯỚC ĐÂY chỉ cộng dồn
+  // ĐỘ DỊCH CHUYỂN (position delta) cho thành viên khác cùng nhóm, bỏ qua việc đích CHÍNH (vd xe moto) còn
+  // tự XOAY theo tiếp tuyến path (facing="path", xem `group.rotation.y = atan2(...)` ở setPathTarget/
+  // seekPathMotion/updatePathAnimation) — nhân vật bị kéo theo chỉ dịch chuyển tới vị trí mới, KHÔNG xoay
+  // theo, nên vẫn giữ nguyên góc cũ trong khi xe bên dưới đã xoay sang hướng khác — lệch hẳn khỏi yên xe,
+  // trông như nhân vật tự đổi hướng sai. Thêm tham số oldRotY: coi CẢ NHÓM là 1 khối cứng — ngoài dịch
+  // chuyển, thành viên khác còn XOAY QUANH vị trí MỚI của đích chính đúng bằng góc rotDelta mà đích chính
+  // vừa xoay thêm, dùng công thức orbit-quanh-pivot y hệt applyRingDrag (tay cầm vòng tròn) — rotDelta=0
+  // tự rút gọn về đúng phép tịnh tiến thuần như bản cũ, không đổi hành vi mọi trường hợp đã chạy đúng (path
+  // thẳng/không xoay).
+  function propagateGroupMove(
+    id: string,
+    group: THREE.Group,
+    oldPos: THREE.Vector3,
+    fullReport: boolean = false,
+    oldRotY: number = group.rotation.y
+  ) {
+    const newPos = group.position;
+    // SỬA (lỗi thật phát hiện qua phản hồi user: "gắn cái [đích chính] vào path thì nó quay đúng chiều,
+    // còn vật thể gộp cùng quay TRÁI CHIỀU" — rotDelta ở đây TRƯỚC ĐÂY là hiệu số thô (new - old) của
+    // rotation.y, KHÔNG quy về khoảng [-π, π] trước khi dùng, khác với applyRingDrag (tay cầm vòng tròn
+    // xoay nhóm thủ công) đã có sẵn bước "while (delta > PI) delta -= 2*PI; ..." — bỏ sót bước này gây lỗi
+    // RÕ RỆT nhất ở seekPathMotion/updatePathAnimation (chạy MỖI khung hình): góc atan2 của đích chính nhảy
+    // qua lại quanh ranh giới ±180° giữa 2 khung hình liên tiếp (vd từ +179° sang -179°, đổi hướng thật rất
+    // nhỏ ~2° nhưng hiệu số thô ra tới ~358°) — thành viên gộp dùng CỘNG DỒN (og.rotation.y += rotDelta,
+    // khác đích chính luôn SET TUYỆT ĐỐI lại mỗi khung hình nên tự sửa đúng ngay) nên lỗi ~360° này bị GHI
+    // ĐÈ VĨNH VIỄN vào góc xoay, làm thành viên gộp lệch hẳn 1 vòng — nhìn như xoay ngược/sai chiều so với
+    // đích chính dù đích chính vẫn hiện đúng. Quy rotDelta về đúng khoảng [-π, π] (luôn chọn hướng xoay
+    // NGẮN HƠN) trước khi dùng, y hệt applyRingDrag.
+    let rotDelta = group.rotation.y - oldRotY;
+    while (rotDelta > Math.PI) rotDelta -= Math.PI * 2;
+    while (rotDelta < -Math.PI) rotDelta += Math.PI * 2;
+    const hasMove = newPos.distanceToSquared(oldPos) > 1e-12;
+    const hasRotate = Math.abs(rotDelta) > 1e-9;
+    if (!hasMove && !hasRotate) return;
+    const myGroupId = getGroupId(id);
+    if (!myGroupId) return;
+    const cos = Math.cos(rotDelta);
+    const sin = Math.sin(rotDelta);
+    for (const otherId of getGroupMemberIds(myGroupId, id)) {
+      const og = findCharacterGroupByUrl(otherId) ?? findCameraGroup(otherId);
+      if (!og) continue;
+      const relX = og.position.x - oldPos.x;
+      const relZ = og.position.z - oldPos.z;
+      og.position.x = newPos.x + (relX * cos + relZ * sin);
+      og.position.y += newPos.y - oldPos.y;
+      og.position.z = newPos.z + (-relX * sin + relZ * cos);
+      if (hasRotate) og.rotation.y += rotDelta;
+      if (attachedGroupRef.current === og) attachTranslateHandle(og);
+      if (fullReport) reportCharacterOrCameraMove(otherId, og);
+      else reportTransform(og, otherId);
+    }
+  }
   // "Gộp"/"Tách nhóm" cho camera (panel camera, cùng tinh thần toggleGroupMember/leaveGroup bên nhân vật) —
   // camera không có state cha nên set THẲNG userData.groupId rồi báo lại danh sách camera (reportCamerasList
   // giờ gồm cả groupId) để panel biết hiện đúng badge "Đang gộp với".
@@ -4862,7 +5504,12 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   // điểm world cụ thể, dùng CHUNG công thức lookAt+rotateY(PI)+up ổn định đã sửa lỗi gimbal-lock trước đó
   // (xem computeOrbitUpVector) — suy ngược az/pitch từ VECTOR hướng camera->target thật (không orbit quanh
   // tâm nào cả, chỉ cần ĐÚNG hướng), rồi tái dùng y hệt logic đặt up.
-  function orientCameraGroupAt(group: THREE.Group, target: THREE.Vector3) {
+  // SỬA (phản hồi thật user: "camera không chĩa ống kính vào nhân vật" — orbit/cut-to mới thêm tự gọi
+  // lookAt() trực tiếp, QUÊN bước bù rotateY(Math.PI) mà hàm NÀY đã làm đúng từ trước — nới kiểu tham số
+  // từ Group sang Object3D (Group vốn kế thừa Object3D, không đổi hành vi chỗ gọi cũ nào) để dùng lại được
+  // CHO CẢ các Object3D tạm (scratch) trong computeOrbitStepPose/computeCutToStepPose, không chỉ group
+  // camera thật — tránh viết lặp lại logic lookAt+rotateY này thêm lần nữa, dễ quên bù như đã xảy ra.
+  function orientCameraGroupAt(group: THREE.Object3D, target: THREE.Vector3) {
     const dir = new THREE.Vector3().subVectors(target, group.position);
     const horiz = Math.sqrt(dir.x * dir.x + dir.z * dir.z);
     const az = Math.atan2(dir.x, dir.z);
@@ -4916,6 +5563,114 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       previewCam.fov = vFovDeg;
       previewCam.updateProjectionMatrix();
     }
+  }
+
+  // SỬA (phản hồi thật user, video mẫu topview.ai: dialog "Render preview" — chọn camera + Current frame +
+  // Resolution + Aspect ratio rồi xuất 1 ảnh tĩnh) — chụp 1 khung hình THẬT từ ĐÚNG góc nhìn của camera
+  // `cameraId` tại kích thước widthPx×heightPx, trả về data URL PNG. Cố ý KHÔNG dùng rendererRef/
+  // previewCameraRef sẵn có (những cái đó gắn với kích thước khung 3D chính/ô preview nhỏ, đổi kích thước
+  // tạm thời rồi trả lại dễ gây giật hình 1 khung hình lúc đang hiển thị) — tạo 1 WebGLRenderer MỚI, dùng
+  // xong disposes() + forceContextLoss() NGAY (không giữ lại instance nào) nên không tích luỹ WebGL context
+  // (đã từng gây bug "quá nhiều context -> màn hình đen" ở phiên làm việc trước — xem ghi chú ở
+  // cameraPreviewBox bên ThreeDBuilderClient.tsx). preserveDrawingBuffer: true để toDataURL() đọc được ảnh
+  // vừa render NGAY, không cần đợi 1 vòng repaint của trình duyệt.
+  // SỬA (phản hồi thật user: "khi không có camera thì lấy màn hình chính để render" — Render preview giờ
+  // cho xuất CẢ từ góc orbit đang xem trong khung 3D chính, không bắt buộc phải đặt 1 vật thể camera nào)
+  // — gộp chung logic "lấy vị trí/hướng/FOV của nguồn hình đang chụp" cho CẢ 2 trường hợp (camera đặt sẵn
+  // vs camera chính cameraRef) vào 1 hàm DÙNG CHUNG cho renderCameraSnapshot/beginVideoCapture/
+  // renderVideoCaptureFrame, tránh viết lặp lại if/else ở cả 3 nơi.
+  function getExportCameraPose(cameraId: string): { position: THREE.Vector3; quaternion: THREE.Quaternion; vFovDeg: number } | null {
+    if (cameraId === EXPORT_CURRENT_VIEW_ID) {
+      const mainCam = cameraRef.current;
+      if (!mainCam) return null;
+      return { position: mainCam.position.clone(), quaternion: mainCam.quaternion.clone(), vFovDeg: mainCam.fov };
+    }
+    const group = findCameraGroup(cameraId);
+    if (!group) return null;
+    const focal = (group.userData.focalLengthMm as number) ?? DEFAULT_FOCAL_MM;
+    const vFovDeg = THREE.MathUtils.radToDeg(2 * Math.atan(CAMERA_SENSOR_HEIGHT_MM / (2 * focal)));
+    return { position: group.position.clone(), quaternion: group.quaternion.clone(), vFovDeg };
+  }
+  function renderCameraSnapshot(cameraId: string, widthPx: number, heightPx: number): string | null {
+    const scene = sceneRef.current;
+    const pose = getExportCameraPose(cameraId);
+    if (!scene || !pose) return null;
+    const aspect = widthPx / heightPx;
+    const cam = new THREE.PerspectiveCamera(pose.vFovDeg, aspect, 0.1, 100);
+    cam.position.copy(pose.position);
+    cam.quaternion.copy(pose.quaternion);
+    cam.updateMatrixWorld(true);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    renderer.setPixelRatio(1);
+    renderer.setSize(widthPx, heightPx);
+    // SỬA (phản hồi thật user: "trong camera chưa có bóng chỉ có trong 3d" — cùng gốc lỗi với ô "Camera
+    // preview": renderer RIÊNG này (dùng để render ảnh Export) cũng phải tự bật shadowMap, không kế thừa
+    // được từ renderer chính của khung 3D lớn.
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    // Ẩn tạm thân máy mọi camera trong lúc chụp — camera đang chụp không được tự quay vào chính nó (y hệt
+    // cách previewRenderRef đã làm cho ô "Camera preview" nhỏ).
+    const cameraObjects = scene.children.filter((c) => c.userData.isCameraObject === true);
+    const prevVisible = cameraObjects.map((c) => c.visible);
+    for (const c of cameraObjects) c.visible = false;
+    renderer.render(scene, cam);
+    cameraObjects.forEach((c, i) => {
+      c.visible = prevVisible[i];
+    });
+    const dataUrl = renderer.domElement.toDataURL("image/png");
+    renderer.dispose();
+    renderer.forceContextLoss();
+    return dataUrl;
+  }
+
+  // SỬA (phản hồi thật user: "có" — làm tiếp phần xuất Video của dialog "Render preview") — renderer/camera
+  // RIÊNG cho 1 LƯỢT ghi video (khác renderCameraSnapshot: ảnh tĩnh tạo-dùng-huỷ ngay trong 1 lần gọi, còn
+  // video cần GIỮ LẠI renderer qua NHIỀU lần render() liên tiếp — mỗi khung hình 1 lần, trong lúc
+  // MediaRecorder ở phía cha đang ghi hình .captureStream() của canvas này) — lưu vào videoCaptureRef, cha
+  // gọi renderVideoCaptureFrame() sau mỗi lần seekSceneToTime() một khung hình mới, rồi endVideoCapture()
+  // dispose khi xong — đảm bảo KHÔNG tích luỹ WebGL context dù ghi video nhiều lần liên tiếp trong 1 phiên.
+  const videoCaptureRef = useRef<{ renderer: THREE.WebGLRenderer; cam: THREE.PerspectiveCamera } | null>(null);
+  function beginVideoCapture(cameraId: string, widthPx: number, heightPx: number): HTMLCanvasElement | null {
+    const scene = sceneRef.current;
+    const pose = getExportCameraPose(cameraId);
+    if (!scene || !pose) return null;
+    videoCaptureRef.current?.renderer.dispose();
+    const aspect = widthPx / heightPx;
+    const cam = new THREE.PerspectiveCamera(pose.vFovDeg, aspect, 0.1, 100);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    renderer.setPixelRatio(1);
+    renderer.setSize(widthPx, heightPx);
+    // SỬA (cùng lý do trên — "trong camera chưa có bóng chỉ có trong 3d") — renderer ghi video cũng cần
+    // tự bật shadowMap riêng.
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
+    videoCaptureRef.current = { renderer, cam };
+    return renderer.domElement;
+  }
+  // Render ĐÚNG 1 khung hình vào renderer đã dựng ở beginVideoCapture — cha gọi hàm này SAU KHI đã
+  // seekSceneToTime() xong (dáng/vị trí mọi nhân vật/path đã ghim đúng khung hình đó), lấy ĐÚNG vị trí/
+  // hướng camera THẬT tại thời điểm này (camera có thể đang di chuyển theo path/gộp nhóm — đọc lại mỗi
+  // khung hình, không chụp 1 lần duy nhất lúc beginVideoCapture).
+  function renderVideoCaptureFrame(cameraId: string) {
+    const entry = videoCaptureRef.current;
+    const scene = sceneRef.current;
+    const pose = getExportCameraPose(cameraId);
+    if (!entry || !scene || !pose) return;
+    entry.cam.position.copy(pose.position);
+    entry.cam.quaternion.copy(pose.quaternion);
+    entry.cam.updateMatrixWorld(true);
+    const cameraObjects = scene.children.filter((c) => c.userData.isCameraObject === true);
+    const prevVisible = cameraObjects.map((c) => c.visible);
+    for (const c of cameraObjects) c.visible = false;
+    entry.renderer.render(scene, entry.cam);
+    cameraObjects.forEach((c, i) => {
+      c.visible = prevVisible[i];
+    });
+  }
+  function endVideoCapture() {
+    videoCaptureRef.current?.renderer.dispose();
+    videoCaptureRef.current?.renderer.forceContextLoss();
+    videoCaptureRef.current = null;
   }
 
   // SỬA (phản hồi thật user, panel camera đầy đủ: dropdown chọn camera) — quét lại TOÀN BỘ danh sách
@@ -5159,64 +5914,497 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   function easeInOutCubic(t: number): number {
     return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
   }
-  function playCameraMove(moveType: string) {
+  // SỬA (phản hồi thật user: "camera từ từ tiến vào quanh cô gái quay 1 vòng sau đó chuyển sang người đàn
+  // ông" — cần chạy NHIỀU bước LIÊN TIẾP, chờ xong bước này mới chạy bước sau) — đổi hàm này thành trả về
+  // Promise, resolve đúng lúc hoạt ảnh chạy xong, để playCameraSequence bên dưới await tuần tự được. Các
+  // nơi gọi cũ (nút bấm tay ở tab "Camera moves") không cần sửa gì — không await Promise vẫn chạy bình
+  // thường như trước.
+  function playCameraMove(moveType: string, durationMs = CAMERA_MOVE_DURATION_MS): Promise<void> {
     const scene = sceneRef.current;
-    if (!scene) return;
+    if (!scene) return Promise.resolve();
     let group = attachedGroupRef.current;
     if (!group || group.userData.isCameraObject !== true) {
       const cams = scene.children.filter((c) => c.userData.isCameraObject === true);
       group = cams.length > 0 ? (cams[cams.length - 1] as THREE.Group) : null;
     }
-    if (!group) return;
+    if (!group) return Promise.resolve();
     const activeGroup = group;
     const startPos = activeGroup.position.clone();
     const startQuat = activeGroup.quaternion.clone();
     const forwardTmp = new THREE.Vector3();
     const startTime = performance.now();
-    function tick(now: number) {
-      const raw = Math.min(1, (now - startTime) / CAMERA_MOVE_DURATION_MS);
-      const t = easeInOutCubic(raw);
-      activeGroup.position.copy(startPos);
-      activeGroup.quaternion.copy(startQuat);
-      switch (moveType) {
-        case "tilt-up":
-          activeGroup.rotateX(t * TILT_ANGLE);
-          break;
-        case "tilt-down":
-          activeGroup.rotateX(-t * TILT_ANGLE);
-          break;
-        case "pan-left":
-          activeGroup.rotateY(t * PAN_ANGLE);
-          break;
-        case "pan-right":
-          activeGroup.rotateY(-t * PAN_ANGLE);
-          break;
-        case "crane-up":
-          activeGroup.position.y = startPos.y + t * CRANE_DIST;
-          break;
-        case "crane-down":
-          activeGroup.position.y = Math.max(0.05, startPos.y - t * CRANE_DIST);
-          break;
-        case "dolly-in":
-          forwardTmp.set(0, 0, -1).applyQuaternion(startQuat);
-          activeGroup.position.addScaledVector(forwardTmp, t * DOLLY_DIST);
-          break;
-        case "static":
-        default:
-          break; // đứng yên — xác nhận đã áp dụng, không đổi gì
+    return new Promise<void>((resolve) => {
+      function tick(now: number) {
+        const raw = Math.min(1, (now - startTime) / durationMs);
+        const t = easeInOutCubic(raw);
+        activeGroup.position.copy(startPos);
+        activeGroup.quaternion.copy(startQuat);
+        switch (moveType) {
+          case "tilt-up":
+            activeGroup.rotateX(t * TILT_ANGLE);
+            break;
+          case "tilt-down":
+            activeGroup.rotateX(-t * TILT_ANGLE);
+            break;
+          case "pan-left":
+            activeGroup.rotateY(t * PAN_ANGLE);
+            break;
+          case "pan-right":
+            activeGroup.rotateY(-t * PAN_ANGLE);
+            break;
+          case "crane-up":
+            activeGroup.position.y = startPos.y + t * CRANE_DIST;
+            break;
+          case "crane-down":
+            activeGroup.position.y = Math.max(0.05, startPos.y - t * CRANE_DIST);
+            break;
+          case "dolly-in":
+            forwardTmp.set(0, 0, -1).applyQuaternion(startQuat);
+            activeGroup.position.addScaledVector(forwardTmp, t * DOLLY_DIST);
+            break;
+          case "static":
+          default:
+            break; // đứng yên — xác nhận đã áp dụng, không đổi gì
+        }
+        // Đồng bộ ảnh xem trước (panel phải) theo ĐÚNG camera đang chạy hoạt ảnh — chủ động đồng bộ Ở ĐÂY
+        // thay vì trông chờ loop() chính (loop() chính chỉ đồng bộ khi camera này CŨNG đang là vật ĐƯỢC CHỌN
+        // — camera lấy theo fallback "mới đặt gần nhất" ở trên có thể KHÔNG phải vật đang chọn).
+        syncPreviewCamFrom(activeGroup);
+        if (attachedGroupRef.current === activeGroup) {
+          // Tay cầm dịch chuyển/xoay bám theo vị trí mới mỗi khung hình, + báo panel Transform số LIVE.
+          attachTranslateHandle(activeGroup);
+          reportCameraTransform(activeGroup);
+        }
+        if (raw < 1) requestAnimationFrame(tick);
+        else resolve();
       }
-      // Đồng bộ ảnh xem trước (panel phải) theo ĐÚNG camera đang chạy hoạt ảnh — chủ động đồng bộ Ở ĐÂY
-      // thay vì trông chờ loop() chính (loop() chính chỉ đồng bộ khi camera này CŨNG đang là vật ĐƯỢC CHỌN
-      // — camera lấy theo fallback "mới đặt gần nhất" ở trên có thể KHÔNG phải vật đang chọn).
-      syncPreviewCamFrom(activeGroup);
-      if (attachedGroupRef.current === activeGroup) {
-        // Tay cầm dịch chuyển/xoay bám theo vị trí mới mỗi khung hình, + báo panel Transform số LIVE.
-        attachTranslateHandle(activeGroup);
-        reportCameraTransform(activeGroup);
+      requestAnimationFrame(tick);
+    });
+  }
+
+  // THÊM (phản hồi thật user: "quay quanh cô gái 1 vòng" — chưa hề có kiểu chuyển động nào xoay quanh 1
+  // ĐIỂM BÊN NGOÀI camera, 8 kiểu cũ (tilt/pan/crane/dolly) chỉ xoay/dịch TẠI CHỖ hoặc THEO HƯỚNG hiện có,
+  // không orbit quanh toạ độ nhân vật khác) — giữ NGUYÊN bán kính + độ cao hiện tại của camera so với tâm
+  // nhân vật mục tiêu (không giật về 1 vị trí mặc định nào), chỉ xoay đều quanh trục Y đi qua tâm đó đúng
+  // 1 vòng (360°), camera luôn hướng nhìn vào đúng tâm nhân vật suốt quá trình — đúng ngữ nghĩa 1 cú orbit
+  // thật trong quay phim. Lưu lại targetUrl vào cameraSequenceLastTargetRef để bước "cut-to" kế tiếp (nếu
+  // có) biết tái dùng ĐÚNG offset góc máy này khi chuyển sang nhân vật khác.
+  // SỬA (phản hồi thật user: "camera di chuyển xuyên qua bàn" — thử hướng "làm vô hình vật đó" (xem lịch
+  // sử sửa cũ: updatePropFadeNearCamera) nhưng vẫn ra kết quả sai/thiếu nhất quán qua nhiều vòng test —
+  // "chuyển sang cách tránh vị trí vật thể xung quanh" — BỎ HẲN hướng làm mờ, quay lại hướng NÉ ĐƯỜNG ĐI,
+  // nhưng đúng như đã thống nhất: né THEO TỪNG GÓC trên vòng tròn (không đẩy đều cả vòng), để lùi xa 1 vật
+  // cản ở góc này không vô tình đẩy camera vào đụng vật khác ở góc khác (đúng lo ngại khách nêu) — xem
+  // buildOrbitRadiusProfile/sampleOrbitRadiusProfile.
+  const OBSTACLE_MARGIN = 0.4; // mét, khoảng đệm an toàn quanh mỗi vật cản (ngoài bán kính ước lượng của nó)
+  const CHARACTER_OBSTACLE_RADIUS = 0.35; // mét, bán kính ước lượng bề ngang 1 người đứng/ngồi (dùng chung cho nhân vật khác, không phải mục tiêu đang quay)
+  function getOrbitObstacles(excludeUrl: string): { x: number; z: number; radius: number }[] {
+    const scene = sceneRef.current;
+    if (!scene) return [];
+    const obstacles: { x: number; z: number; radius: number }[] = [];
+    for (const obj of scene.children) {
+      if (!obj.userData.isCharacterMannequin || obj.userData.isCameraObject === true) continue;
+      if (obj.userData.characterUrl === excludeUrl) continue; // chính nhân vật đang orbit quanh — không né chính nó
+      const group = obj as THREE.Group;
+      if (group.userData.rawScale === true) {
+        // Props (bàn/ghế...) — đo đúng kích thước thật qua bounding box, lấy bán kính ngang (mặt phẳng XZ).
+        const box = new THREE.Box3().setFromObject(group);
+        if (box.isEmpty()) continue;
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        obstacles.push({ x: center.x, z: center.z, radius: Math.max(size.x, size.z) / 2 });
+      } else {
+        // Nhân vật KHÁC (không phải mục tiêu đang quay) — dùng bán kính ước lượng cố định, đủ dùng (không
+        // cần đo chính xác hình học từng người, chỉ cần đừng để camera xuyên qua người ta).
+        obstacles.push({ x: group.position.x, z: group.position.z, radius: CHARACTER_OBSTACLE_RADIUS });
       }
-      if (raw < 1) requestAnimationFrame(tick);
     }
-    requestAnimationFrame(tick);
+    return obstacles;
+  }
+  const ORBIT_RADIUS_SAMPLES = 36; // mỗi 10°
+  function buildOrbitRadiusProfile(targetCenter: THREE.Vector3, baseRadius: number, obstacles: { x: number; z: number; radius: number }[]): number[] {
+    const profile = new Array<number>(ORBIT_RADIUS_SAMPLES).fill(baseRadius);
+    for (let i = 0; i < ORBIT_RADIUS_SAMPLES; i++) {
+      const angle = (i / ORBIT_RADIUS_SAMPLES) * Math.PI * 2;
+      let r = baseRadius;
+      for (const obs of obstacles) {
+        const dx = obs.x - targetCenter.x;
+        const dz = obs.z - targetCenter.z;
+        const dist = Math.hypot(dx, dz);
+        const obsRadius = obs.radius + OBSTACLE_MARGIN;
+        if (dist <= obsRadius) continue; // tâm orbit nằm trong/sát vật cản — trường hợp suy biến, bỏ qua
+        const obsAngle = Math.atan2(dz, dx);
+        let angleDiff = angle - obsAngle;
+        angleDiff = Math.atan2(Math.sin(angleDiff), Math.cos(angleDiff)); // chuẩn hoá về [-π, π]
+        const halfAngle = Math.asin(Math.min(1, obsRadius / dist));
+        // Góc này THẬT SỰ cắt qua vùng cấm của vật cản (nhìn từ tâm orbit) — đẩy bán kính QUA KHỎI vật cản
+        // hẳn (dist + obsRadius), không chỉ né vừa đủ chạm biên, để có khoảng đệm an toàn thật.
+        if (Math.abs(angleDiff) <= halfAngle) r = Math.max(r, dist + obsRadius);
+      }
+      profile[i] = r;
+    }
+    // Làm mượt (trung bình 3 điểm liền kề, có vòng lặp quanh 360°) để bán kính đổi dần, không giật cục giữa
+    // 2 mẫu liền nhau.
+    return profile.map((_, i) => {
+      const prev = profile[(i - 1 + ORBIT_RADIUS_SAMPLES) % ORBIT_RADIUS_SAMPLES];
+      const next = profile[(i + 1) % ORBIT_RADIUS_SAMPLES];
+      return (prev + profile[i] + next) / 3;
+    });
+  }
+  function sampleOrbitRadiusProfile(profile: number[], angle: number): number {
+    const n = profile.length;
+    const normalized = (((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2);
+    const idxF = normalized * n;
+    const i0 = Math.floor(idxF) % n;
+    const i1 = (i0 + 1) % n;
+    const frac = idxF - Math.floor(idxF);
+    return profile[i0] * (1 - frac) + profile[i1] * frac;
+  }
+  const cameraSequenceLastTargetRef = useRef<string | null>(null);
+  // SỬA (phản hồi thật user: "quay cô gái từ ngực trở lên thì AI trả về cái gì để code tạo đường đi" —
+  // xác nhận "ok vậy em làm đi") — bỏ hẳn hằng số TUYỆT ĐỐI cố định (ORBIT_EYE_HEIGHT=1.2, không co giãn
+  // theo từng nhân vật) — tính theo TỈ LỆ % chiều cao THẬT của chính nhân vật đó (characterHeightUnits, đã
+  // có sẵn + CHÍNH XÁC cho mọi nhân vật dù cao/thấp/trẻ em, cùng công thức 0.55 đã dùng cho camera tĩnh ở
+  // setCameraView) — "full" (toàn thân, mặc định) nhắm ngang bụng/ngực ~55% chiều cao; "upper" (cận mặt)
+  // nhắm cao hơn ~88% (gần cổ/mặt) VÀ đứng gần hơn hẳn (radiusScale 0.5) + hạ camera xuống ngang đúng điểm
+  // nhắm đó (thay vì giữ nguyên độ cao camera cũ, cho khung hình cận mặt tự nhiên, không nhìn chéo từ xa).
+  function resolveOrbitFraming(framing: "full" | "upper"): { heightFrac: number; radiusScale: number } {
+    return framing === "upper" ? { heightFrac: 0.88, radiusScale: 0.5 } : { heightFrac: 0.55, radiusScale: 1 };
+  }
+  function playCameraOrbit(targetUrl: string, durationMs = 5000, framing: "full" | "upper" = "full"): Promise<void> {
+    const scene = sceneRef.current;
+    if (!scene) return Promise.resolve();
+    let group = attachedGroupRef.current;
+    if (!group || group.userData.isCameraObject !== true) {
+      const cams = scene.children.filter((c) => c.userData.isCameraObject === true);
+      group = cams.length > 0 ? (cams[cams.length - 1] as THREE.Group) : null;
+    }
+    const targetGroup = findCharacterGroupByUrl(targetUrl);
+    if (!group || !targetGroup) return Promise.resolve();
+    const activeGroup = group;
+    const { heightFrac, radiusScale } = resolveOrbitFraming(framing);
+    const targetCenter = targetGroup.position.clone();
+    targetCenter.y += characterHeightUnits * heightFrac;
+    const dx = activeGroup.position.x - targetCenter.x;
+    const dz = activeGroup.position.z - targetCenter.z;
+    const baseRadius = Math.max(0.3, Math.hypot(dx, dz) * radiusScale);
+    const startAngle = Math.atan2(dz, dx);
+    const camHeight = framing === "upper" ? targetCenter.y : activeGroup.position.y;
+    // Né vật cản (bàn/ghế/nhân vật khác) theo TỪNG GÓC trên vòng tròn — xem buildOrbitRadiusProfile. Tính 1
+    // LẦN trước khi hoạt ảnh chạy (vật cản không tự di chuyển giữa chừng 1 cú orbit), không phải mỗi khung
+    // hình, đỡ tốn tính toán lặp lại vô ích.
+    const radiusProfile = buildOrbitRadiusProfile(targetCenter, baseRadius, getOrbitObstacles(targetUrl));
+    const startTime = performance.now();
+    return new Promise<void>((resolve) => {
+      function tick(now: number) {
+        const raw = Math.min(1, (now - startTime) / durationMs);
+        const angle = startAngle + raw * Math.PI * 2;
+        const radius = sampleOrbitRadiusProfile(radiusProfile, angle);
+        activeGroup.position.set(targetCenter.x + radius * Math.cos(angle), camHeight, targetCenter.z + radius * Math.sin(angle));
+        orientCameraGroupAt(activeGroup, targetCenter);
+        syncPreviewCamFrom(activeGroup);
+        if (attachedGroupRef.current === activeGroup) {
+          attachTranslateHandle(activeGroup);
+          reportCameraTransform(activeGroup);
+        }
+        if (raw < 1) requestAnimationFrame(tick);
+        else {
+          cameraSequenceLastTargetRef.current = targetUrl;
+          resolve();
+        }
+      }
+      requestAnimationFrame(tick);
+    });
+  }
+
+  // THÊM (phản hồi thật user: "...sau đó chuyển sang người đàn ông" — cắt cảnh SANG nhân vật khác, đúng
+  // ngữ nghĩa "cut" dựng phim: đổi ngay lập tức, không chạy hoạt ảnh di chuyển từ từ) — giữ NGUYÊN kiểu
+  // khung hình (cùng vector lệch tâm, cùng khoảng cách/độ cao) đang có so với nhân vật VỪA orbit/cut trước
+  // đó (cameraSequenceLastTargetRef), chỉ đổi TÂM sang nhân vật mới — giữ phong cách quay nhất quán giữa 2
+  // cú máy liền nhau thay vì nhảy về 1 khung hình mặc định vô nghĩa. Chưa có tham chiếu nào trước đó (bước
+  // đầu tiên trong chuỗi) thì giữ nguyên vị trí hiện tại, chỉ xoay camera nhìn thẳng vào nhân vật mới.
+  // SỬA (phản hồi thật user, prompt điện ảnh thật: "Giai đoạn 3: chuyển camera sang người đàn ông (11-14
+  // giây)... Sử dụng Tracking ngang kết hợp Pan mượt mà... Không cắt cảnh đột ngột" — "cut-to" ban đầu
+  // thiết kế là CẮT TỨC THÌ (đúng nghĩa "cut" trong dựng phim), nhưng khách cụ thể này lại muốn 1 chuyển
+  // tiếp MƯỢT có thời lượng riêng (3 giây), không phải cắt khô khốc) — đổi thành CÓ ANIMATION khi được cho
+  // `durationMs` > 0 (nội suy tuyến tính vị trí + slerp góc quay từ tư thế HIỆN TẠI sang tư thế đích tính
+  // sẵn), mặc định 300ms (gần như tức thời, giữ đúng hành vi "cut" cũ cho trường hợp không khai báo rõ
+  // thời lượng).
+  function playCameraCutTo(targetUrl: string, durationMs = 300): Promise<void> {
+    const scene = sceneRef.current;
+    if (!scene) return Promise.resolve();
+    let group = attachedGroupRef.current;
+    if (!group || group.userData.isCameraObject !== true) {
+      const cams = scene.children.filter((c) => c.userData.isCameraObject === true);
+      group = cams.length > 0 ? (cams[cams.length - 1] as THREE.Group) : null;
+    }
+    const targetGroup = findCharacterGroupByUrl(targetUrl);
+    if (!group || !targetGroup) return Promise.resolve();
+    const activeGroup = group;
+    // "cut-to" chưa có khái niệm framing riêng (chỉ "orbit" mới phân biệt full/upper theo yêu cầu) — dùng
+    // mặc định tỉ lệ "full" (0.55) nhất quán với playCameraOrbit khi không chỉ định gì khác.
+    const newCenter = targetGroup.position.clone();
+    newCenter.y += characterHeightUnits * 0.55;
+    const prevTargetUrl = cameraSequenceLastTargetRef.current;
+    const prevTargetGroup = prevTargetUrl ? findCharacterGroupByUrl(prevTargetUrl) : null;
+    const startPos = activeGroup.position.clone();
+    const startQuat = activeGroup.quaternion.clone();
+    let endPos = startPos.clone();
+    if (prevTargetGroup) {
+      const prevCenter = prevTargetGroup.position.clone();
+      prevCenter.y += characterHeightUnits * 0.55;
+      const offset = startPos.clone().sub(prevCenter);
+      endPos = newCenter.clone().add(offset);
+    }
+    const endScratch = new THREE.Object3D();
+    endScratch.position.copy(endPos);
+    orientCameraGroupAt(endScratch, newCenter);
+    const endQuat = endScratch.quaternion.clone();
+    const startTime = performance.now();
+    return new Promise<void>((resolve) => {
+      function tick(now: number) {
+        const raw = Math.min(1, (now - startTime) / durationMs);
+        const t = easeInOutCubic(raw);
+        activeGroup.position.lerpVectors(startPos, endPos, t);
+        activeGroup.quaternion.slerpQuaternions(startQuat, endQuat, t);
+        syncPreviewCamFrom(activeGroup);
+        if (attachedGroupRef.current === activeGroup) {
+          attachTranslateHandle(activeGroup);
+          reportCameraTransform(activeGroup);
+        }
+        if (raw < 1) requestAnimationFrame(tick);
+        else {
+          cameraSequenceLastTargetRef.current = targetUrl;
+          resolve();
+        }
+      }
+      requestAnimationFrame(tick);
+    });
+  }
+
+  // THÊM (phản hồi thật user: chạy đúng kịch bản nhiều bước "tiến vào -> quay quanh người A -> chuyển
+  // sang người B" LIÊN TỤC, không chỉ 1 động tác đơn lẻ) — chạy TUẦN TỰ từng bước (await xong bước này mới
+  // sang bước kế), không chạy song song (orbit/dolly chồng lên nhau sẽ ra kết quả vô nghĩa vì cùng ghi đè
+  // 1 camera). targetUrl thiếu/không tìm thấy cho bước "orbit"/"cut-to" thì bỏ qua đúng bước đó, không
+  // chặn các bước còn lại trong chuỗi.
+  type CameraSequenceStep = { type: string; targetUrl?: string; durationSeconds?: number; framing?: "full" | "upper" };
+  type CameraSequenceRecord = { cameraId: string; startPos: { x: number; y: number; z: number }; startQuat: { x: number; y: number; z: number; w: number } };
+  async function playCameraSequence(steps: CameraSequenceStep[]): Promise<CameraSequenceRecord | null> {
+    cameraSequenceLastTargetRef.current = null;
+    // THÊM (phản hồi thật user: "làm thật chức năng Timeline, kéo playhead qua dải camera phải thấy camera
+    // di chuyển đúng quỹ đạo" — cần GHI LẠI điểm xuất phát THẬT (trước khi chạy bước đầu tiên) + camera nào
+    // đã chạy, để ThreeDBuilderClient.tsx lưu thành 1 "dải" trên track Transform, và setCameraSequenceAtTime
+    // bên dưới tái tạo lại ĐÚNG quỹ đạo này một cách thuần tuý (không animation) tại bất kỳ mốc giây nào khi
+    // scrub — PHẢI replay từ ĐÚNG 1 điểm xuất phát cố định, không phải "camera đang đứng đâu lúc đó".
+    const scene = sceneRef.current;
+    let group = attachedGroupRef.current;
+    if (!group || group.userData.isCameraObject !== true) {
+      const cams = scene?.children.filter((c) => c.userData.isCameraObject === true) ?? [];
+      group = cams.length > 0 ? (cams[cams.length - 1] as THREE.Group) : null;
+    }
+    if (!group) return null;
+    const cameraId = group.userData.characterUrl as string;
+    const startPos = { x: group.position.x, y: group.position.y, z: group.position.z };
+    const startQuat = { x: group.quaternion.x, y: group.quaternion.y, z: group.quaternion.z, w: group.quaternion.w };
+    for (const step of steps) {
+      const durationMs = step.durationSeconds !== undefined ? step.durationSeconds * 1000 : undefined;
+      if (step.type === "orbit") {
+        if (step.targetUrl) await playCameraOrbit(step.targetUrl, durationMs, step.framing ?? "full");
+      } else if (step.type === "cut-to") {
+        if (step.targetUrl) await playCameraCutTo(step.targetUrl, durationMs);
+      } else {
+        await playCameraMove(step.type, durationMs);
+      }
+    }
+    return { cameraId, startPos, startQuat };
+  }
+
+  // THÊM (phản hồi thật user: chuỗi camera thường chạy NGAY SAU KHI vừa đặt nhân vật trong cùng 1 lượt AI
+  // dàn cảnh — nhân vật vừa addCharacterAt xong CHƯA CHẮC đã tải model .glb xong, group của họ CHƯA tồn
+  // tại thật trong scene, orbit/cut-to gọi findCharacterGroupByUrl sẽ null và âm thầm bỏ qua bước đó —
+  // đúng loại lỗi race-condition đã gặp + đã fix 1 lần cho setCharacterMotionWhenReady, áp dụng lại CHÍNH
+  // XÁC cùng 1 kiểu chờ (polling theo motionMixersRef, deadline 5s) nhưng chờ ĐỦ cho MỌI targetUrl xuất
+  // hiện trong chuỗi, không chỉ 1 nhân vật.
+  function playCameraSequenceWhenReady(steps: CameraSequenceStep[]): Promise<CameraSequenceRecord | null> {
+    // SỬA (phản hồi thật user: "khi xem lại vẫn không có camera" — trước đây việc "đảm bảo có camera"
+    // nằm ở ThreeDBuilderClient.tsx, dựa vào state `cameraActive` (báo ngược bất đồng bộ qua
+    // onCamerasChanged) — không tin cậy 100% vì có thể lệch nhịp với trạng thái THẬT của scene. Chuyển
+    // hẳn việc này vào ĐÂY, đọc TRỰC TIẾP scene.children (sự thật tuyệt đối, không qua state trung gian
+    // nào) — còn 0 camera thật sự thì tự tạo 1 camera "Front medium" mặc định TRƯỚC khi chạy chuỗi, luôn
+    // đảm bảo có cái để orbit/cut-to/dolly... thao tác lên, bất kể lịch sử trước đó thế nào.
+    const scene = sceneRef.current;
+    if (scene && !scene.children.some((c) => c.userData.isCameraObject === true)) {
+      setCameraView(0, 0, 2, "Front medium");
+    }
+    const neededUrls = Array.from(new Set(steps.map((s) => s.targetUrl).filter((u): u is string => !!u)));
+    const deadline = performance.now() + 5000;
+    return new Promise<CameraSequenceRecord | null>((resolve) => {
+      const tryRun = () => {
+        const allReady = neededUrls.every((u) => motionMixersRef.current.get(u));
+        if (allReady || performance.now() >= deadline) {
+          playCameraSequence(steps).then(resolve);
+          return;
+        }
+        requestAnimationFrame(tryRun);
+      };
+      tryRun();
+    });
+  }
+
+  // THÊM (phản hồi thật user: "làm thật Timeline" — tính TOÀN BỘ tư thế camera tại 1 mốc giây BẤT KỲ trong
+  // chuỗi, THUẦN TUÝ theo công thức (không chạy requestAnimationFrame, không phụ thuộc camera đang đứng ở
+  // đâu lúc gọi) — dùng khi kéo playhead timeline, cho kết quả xác định (deterministic), scrub tới lui bao
+  // nhiêu lần cũng ra đúng 1 kết quả cho cùng 1 mốc giây, không bị trôi/lệch dần qua nhiều lần scrub. Phải
+  // "chạy nhanh" qua các bước ĐÃ XONG trước mốc giây đó để có đúng điểm xuất phát cho bước ĐANG chứa mốc đó
+  // (đặc biệt "cut-to" cần biết tâm mục tiêu của bước orbit/cut-to NGAY TRƯỚC nó, y hệt logic
+  // cameraSequenceLastTargetRef ở playCameraCutTo, nhưng tính cục bộ trong hàm này, không đụng ref dùng
+  // chung cho chế độ phát LIVE).
+  // SỬA (phản hồi thật user, prompt điện ảnh thật: "20 giây", timing riêng từng giai đoạn 4/7/3/6 giây —
+  // không phải lúc nào cũng dùng đúng thời lượng mặc định) — ưu tiên `durationSeconds` của CHÍNH bước đó
+  // (khách/AI đã chỉ định rõ) nếu có, chỉ rơi về mặc định cố định khi bước đó KHÔNG khai báo thời lượng
+  // riêng (xem comment ở SYSTEM_PROMPT route ai-scene-plan: AI chỉ điền durationSeconds khi khách nêu rõ
+  // mốc giây, không tự bịa).
+  function getCameraStepDurationSec(step: CameraSequenceStep): number {
+    if (step.durationSeconds !== undefined) return step.durationSeconds;
+    if (step.type === "orbit") return 5;
+    if (step.type === "cut-to") return 0.3; // "cắt cảnh" tức thời mặc định — vẫn cho 1 khoảng nhỏ để có chỗ hiển thị/scrub trên timeline
+    return CAMERA_MOVE_DURATION_MS / 1000;
+  }
+  function resolveOrbitTargetCenter(targetUrl: string, framing: "full" | "upper" = "full"): THREE.Vector3 | null {
+    const g = findCharacterGroupByUrl(targetUrl);
+    if (!g) return null;
+    const c = g.position.clone();
+    c.y += characterHeightUnits * resolveOrbitFraming(framing).heightFrac;
+    return c;
+  }
+  function computeSimpleStepPose(type: string, basePos: THREE.Vector3, baseQuat: THREE.Quaternion, t: number): { pos: THREE.Vector3; quat: THREE.Quaternion } {
+    const scratch = new THREE.Object3D();
+    scratch.position.copy(basePos);
+    scratch.quaternion.copy(baseQuat);
+    const te = easeInOutCubic(t);
+    switch (type) {
+      case "tilt-up":
+        scratch.rotateX(te * TILT_ANGLE);
+        break;
+      case "tilt-down":
+        scratch.rotateX(-te * TILT_ANGLE);
+        break;
+      case "pan-left":
+        scratch.rotateY(te * PAN_ANGLE);
+        break;
+      case "pan-right":
+        scratch.rotateY(-te * PAN_ANGLE);
+        break;
+      case "crane-up":
+        scratch.position.y = basePos.y + te * CRANE_DIST;
+        break;
+      case "crane-down":
+        scratch.position.y = Math.max(0.05, basePos.y - te * CRANE_DIST);
+        break;
+      case "dolly-in": {
+        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(baseQuat);
+        scratch.position.addScaledVector(fwd, te * DOLLY_DIST);
+        break;
+      }
+      case "static":
+      default:
+        break;
+    }
+    return { pos: scratch.position.clone(), quat: scratch.quaternion.clone() };
+  }
+  function computeOrbitStepPose(
+    basePos: THREE.Vector3,
+    targetCenter: THREE.Vector3,
+    t: number,
+    framing: "full" | "upper" = "full",
+    targetUrl?: string
+  ): { pos: THREE.Vector3; quat: THREE.Quaternion } {
+    const { radiusScale } = resolveOrbitFraming(framing);
+    const dx = basePos.x - targetCenter.x;
+    const dz = basePos.z - targetCenter.z;
+    const baseRadius = Math.max(0.3, Math.hypot(dx, dz) * radiusScale);
+    const startAngle = Math.atan2(dz, dx);
+    const angle = startAngle + t * Math.PI * 2;
+    // Né vật cản y hệt bản sống (playCameraOrbit) — tính lại profile mỗi lần gọi (dùng cho scrub timeline,
+    // không lưu cache qua lại giữa các lần gọi vì vật cản có thể đã bị kéo đi chỗ khác giữa 2 lần scrub).
+    const radius = targetUrl ? sampleOrbitRadiusProfile(buildOrbitRadiusProfile(targetCenter, baseRadius, getOrbitObstacles(targetUrl)), angle) : baseRadius;
+    const camHeight = framing === "upper" ? targetCenter.y : basePos.y;
+    const pos = new THREE.Vector3(targetCenter.x + radius * Math.cos(angle), camHeight, targetCenter.z + radius * Math.sin(angle));
+    const scratch = new THREE.Object3D();
+    scratch.position.copy(pos);
+    orientCameraGroupAt(scratch, targetCenter);
+    return { pos, quat: scratch.quaternion.clone() };
+  }
+  // SỬA (cùng lý do ở playCameraCutTo — khách muốn "cut-to" mượt dần theo thời gian, không cắt khô khốc) —
+  // nhận thêm baseQuat + t, lerp vị trí/slerp góc quay từ tư thế NGAY TRƯỚC bước này tới tư thế đích tính
+  // sẵn, y hệt công thức animation thật của playCameraCutTo.
+  function computeCutToStepPose(
+    basePos: THREE.Vector3,
+    baseQuat: THREE.Quaternion,
+    targetCenter: THREE.Vector3,
+    prevTargetCenter: THREE.Vector3 | null,
+    t: number
+  ): { pos: THREE.Vector3; quat: THREE.Quaternion } {
+    const endPos = prevTargetCenter ? targetCenter.clone().add(basePos.clone().sub(prevTargetCenter)) : basePos.clone();
+    const scratch = new THREE.Object3D();
+    scratch.position.copy(endPos);
+    orientCameraGroupAt(scratch, targetCenter);
+    const endQuat = scratch.quaternion.clone();
+    const te = easeInOutCubic(t);
+    const pos = basePos.clone().lerp(endPos, te);
+    const quat = baseQuat.clone().slerp(endQuat, te);
+    return { pos, quat };
+  }
+  function computeCameraSequenceStateAtTime(
+    startPos: THREE.Vector3,
+    startQuat: THREE.Quaternion,
+    steps: CameraSequenceStep[],
+    elapsedSeconds: number
+  ): { pos: THREE.Vector3; quat: THREE.Quaternion } {
+    let basePos = startPos.clone();
+    let baseQuat = startQuat.clone();
+    let prevTargetCenter: THREE.Vector3 | null = null;
+    let remaining = Math.max(0, elapsedSeconds);
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      const dur = getCameraStepDurationSec(step);
+      const isLastStep = i === steps.length - 1;
+      const targetCenter = step.targetUrl ? resolveOrbitTargetCenter(step.targetUrl, step.framing ?? "full") : null;
+      const withinThisStep = remaining < dur || isLastStep;
+      const t = dur > 0 ? Math.min(1, remaining / dur) : 1;
+      let result: { pos: THREE.Vector3; quat: THREE.Quaternion };
+      if (step.type === "orbit" && targetCenter) result = computeOrbitStepPose(basePos, targetCenter, t, step.framing ?? "full", step.targetUrl);
+      else if (step.type === "cut-to" && targetCenter) result = computeCutToStepPose(basePos, baseQuat, targetCenter, prevTargetCenter, t);
+      else result = computeSimpleStepPose(step.type, basePos, baseQuat, t);
+      if (withinThisStep) return result;
+      basePos = result.pos;
+      baseQuat = result.quat;
+      if (targetCenter) prevTargetCenter = targetCenter;
+      remaining -= dur;
+    }
+    return { pos: basePos, quat: baseQuat };
+  }
+  // Áp DUY NHẤT 1 lần (không animation) — khách kéo playhead timeline qua "dải" camera đã ghi lại thì gọi
+  // hàm này, đồng bộ y hệt hiệu ứng syncPreviewCamFrom/attachTranslateHandle/reportCameraTransform mà
+  // playCameraMove/Orbit/CutTo đã làm mỗi khung hình, chỉ khác là tính 1 lần cho ĐÚNG mốc giây yêu cầu.
+  function setCameraSequenceAtTime(
+    cameraId: string,
+    startPos: { x: number; y: number; z: number },
+    startQuat: { x: number; y: number; z: number; w: number },
+    steps: CameraSequenceStep[],
+    elapsedSeconds: number
+  ) {
+    const group = findCameraGroup(cameraId);
+    if (!group) return;
+    const basePos = new THREE.Vector3(startPos.x, startPos.y, startPos.z);
+    const baseQuat = new THREE.Quaternion(startQuat.x, startQuat.y, startQuat.z, startQuat.w);
+    const { pos, quat } = computeCameraSequenceStateAtTime(basePos, baseQuat, steps, elapsedSeconds);
+    group.position.copy(pos);
+    group.quaternion.copy(quat);
+    syncPreviewCamFrom(group);
+    if (attachedGroupRef.current === group) {
+      attachTranslateHandle(group);
+      reportCameraTransform(group);
+    }
   }
 
   // SỬA (phản hồi thật user, gửi ảnh mẫu panel camera đầy đủ) — chọn 1 camera THEO ĐÚNG ID (từ dropdown
@@ -5360,6 +6548,12 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     // vẫn giữ nguyên hiện trong lúc đang kéo slider (xem motionPanelOpenRef, bật bởi handlePointerDown lúc
     // bấm lại nhân vật, không phải ở đây).
     const clipChanged = prevClipName !== clipName;
+    // SỬA (xem ghi chú đầy đủ ở khai báo frozenPoseUrlsRef) — MỌI lần THẬT SỰ đổi clip (kể cả đổi sang
+    // null, vd nút "Dừng") đều gỡ cờ "đóng băng tư thế tuỳ chỉnh" trước — nếu lời gọi này tới từ
+    // enterHandPoseMode/applyCustomPose (muốn ĐÓNG BĂNG), chúng sẽ tự add lại NGAY SAU KHI hàm này return,
+    // nên thứ tự đó vẫn ra đúng kết quả đóng băng; còn nút "Dừng" bình thường thì KHÔNG add lại gì cả, nên
+    // sẽ fade về bind pose đúng như nhãn nút đã ghi, không bị kẹt đóng băng từ 1 phiên chỉnh dáng trước đó.
+    if (clipChanged) frozenPoseUrlsRef.current.delete(characterUrl);
     if (!clipName) {
       prevAction?.fadeOut(0.2);
       entry.action = null;
@@ -5422,6 +6616,28 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       gizmoSuppressedRef.current = true;
       motionPanelOpenRef.current = false;
     }
+  }
+  // THÊM (phản hồi thật user: "AI dàn cảnh gán động tác cho nhân vật MỚI thêm có thể bị rớt âm thầm" —
+  // handleScenePromptSubmit cũ dùng setTimeout(1200) cố định rồi gọi thẳng setCharacterMotion, trong khi
+  // setCharacterMotion tự "if (!entry) return" im lặng nếu model .glb chưa tải xong kịp — mạng chậm hoặc
+  // nhiều nhân vật tải cùng lúc hoàn toàn có thể vượt quá 1.2s, khiến động tác AI chọn bị bỏ qua không
+  // 1 lỗi nào hiện ra) — bản "chờ sẵn sàng" đúng CÙNG pattern applyPoseDataWhenReady/
+  // applyEstimatedPoseWhenReady đã verify hoạt động tốt: polling bằng requestAnimationFrame tới khi nào
+  // motionMixersRef có entry của đúng nhân vật này (hoặc hết 5s thì bỏ cuộc, không treo mãi).
+  function setCharacterMotionWhenReady(
+    characterUrl: string,
+    clipName: string | null,
+    opts?: { speed?: number; trimStart?: number; trimEnd?: number; mirror?: boolean }
+  ) {
+    const deadline = performance.now() + 5000;
+    const tryApply = () => {
+      if (motionMixersRef.current.get(characterUrl)) {
+        setCharacterMotion(characterUrl, clipName, opts);
+        return;
+      }
+      if (performance.now() < deadline) requestAnimationFrame(tryApply);
+    };
+    tryApply();
   }
   // Danh sách tên clip CÓ SẴN cho đúng nhân vật này (rỗng nếu model .glb không có animation nào) — panel
   // "Motions" bên cha dùng để biết có nên hiện nút động tác hay không, không cần đoán trước theo modelUrl.
@@ -5838,6 +7054,31 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     const elbowWorld = elbowBone.getWorldPosition(new THREE.Vector3());
     return group.worldToLocal(elbowWorld);
   }
+  // SỬA (phản hồi thật user, gửi ảnh: "khi cho nhân vật ngồi các điểm chỉnh cử động không đúng vị trí, lên
+  // rất khó chỉnh" — xác nhận: bật "Chỉnh dáng toàn thân (IK)" ngay sau khi áp 1 Motion (vd "Ngồi") thì các
+  // quả cầu tay cầm (targetDummy/handleMesh/poleDummy/poleHandleMesh) vẫn đứng ở vị trí BIND POSE lúc dựng
+  // nhân vật (tính 1 lần khi tạo, xem buildLimbIK) — vì Motion chạy qua AnimationMixer, bỏ qua HẲN hệ
+  // thống IK dummy này, nên dummy không tự biết khớp đã di chuyển sang dáng ngồi. Trước đây CHỈ effect
+  // "Dựng lại mannequin" mới đồng bộ lại dummy theo đúng dáng hiện tại (xem khối "oldSnap" ở trên, dùng
+  // khi khôi phục dáng TAY đã lưu dở) — enterHandPoseMode (bật từ Motion, không phải từ dáng tay đã lưu)
+  // chưa từng gọi đồng bộ này. Tách logic đó ra hàm dùng chung, gọi thêm ở đây NGAY sau khi dừng Motion.
+  function syncIKHandlesToCurrentPose(characterUrl: string) {
+    const group = findCharacterGroupByUrl(characterUrl);
+    const ik = characterIKRef.current.get(characterUrl);
+    if (!group || !ik) return;
+    group.updateMatrixWorld(true);
+    for (const limb of [ik.left, ik.right, ik.legLeft, ik.legRight]) {
+      const effectorWorldPos = limb.effectorBone.getWorldPosition(new THREE.Vector3());
+      const localPos = group.worldToLocal(effectorWorldPos.clone());
+      limb.targetDummy.position.copy(localPos);
+      limb.targetDummy.updateMatrixWorld(true);
+      limb.handleMesh.position.copy(localPos);
+      const poleLocalPos = computeDefaultPoleLocalPos(group, limb.linkBones[0]);
+      limb.poleDummy.position.copy(poleLocalPos);
+      limb.poleDummy.updateMatrixWorld(true);
+      limb.poleHandleMesh.position.copy(poleLocalPos);
+    }
+  }
   // Dựng 1 chuỗi IK (khớp gốc+khớp giữa -> khớp cuối) cho ĐÚNG 1 bên của 1 nhân vật — gọi lại MỖI LẦN effect
   // "Dựng lại mannequin" chạy (vì cloneSkeleton tạo ra các Bone instance HOÀN TOÀN MỚI mỗi lần, tham chiếu
   // cũ trong characterIKRef sẽ trỏ vào bone đã bị gỡ khỏi scene) — null nếu model này không khớp bất kỳ
@@ -5913,6 +7154,21 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     // solveArmIK.
     const upperBone = skeleton.bones[upperIdx];
     const lowerBone = skeleton.bones[lowerIdx];
+    // THÊM (tính năng "tạo dáng từ ảnh") — chụp dáng bind-pose GỐC của 2 xương NGAY tại đây, trước khi
+    // bất kỳ IK/pose nào từng áp (group vẫn ở matrix bind-pose gốc lúc này — xem ghi chú đầy đủ ở
+    // ArmIKEntry.upperRootRelativeBindQuat về lý do dùng getWorldQuaternion thay vì dò tên xương cha).
+    group.updateMatrixWorld(true);
+    const groupWorldQuatInv = group.getWorldQuaternion(new THREE.Quaternion()).invert();
+    const upperBindQuat = upperBone.quaternion.clone();
+    const upperRootRelativeBindQuat = groupWorldQuatInv.clone().multiply(upperBone.getWorldQuaternion(new THREE.Quaternion()));
+    const lowerBindQuat = lowerBone.quaternion.clone();
+    const lowerRootRelativeBindQuat = groupWorldQuatInv.clone().multiply(lowerBone.getWorldQuaternion(new THREE.Quaternion()));
+    // THÊM (khớp cổ chân — xem setLimbAnglePose) — chụp bind-pose của CHÍNH effectorBone (bàn chân cho
+    // chân, bàn tay cho tay) cùng kỹ thuật upper/lowerBindQuat ở trên — trước giờ effectorBone chỉ dùng đọc
+    // VỊ TRÍ (targetDummy), chưa bao giờ cần bindQuat vì chưa ai set quaternion của nó.
+    const effectorBone = skeleton.bones[palmIdx];
+    const effectorBindQuat = effectorBone.quaternion.clone();
+    const effectorRootRelativeBindQuat = groupWorldQuatInv.clone().multiply(effectorBone.getWorldQuaternion(new THREE.Quaternion()));
     const poleLocalPos = computeDefaultPoleLocalPos(group, lowerBone);
     const poleDummy = new THREE.Object3D();
     poleDummy.position.copy(poleLocalPos);
@@ -5943,12 +7199,18 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     // links PHẢI đi từ khớp GẦN effector nhất lùi dần về khớp XA nhất (LowerArm là cha trực tiếp của
     // Palm, UpperArm là cha của LowerArm) — xem solveArmIK, thứ tự này quyết định đúng vòng lặp CCD.
     return {
-      effectorBone: skeleton.bones[palmIdx],
+      effectorBone,
       linkBones: [lowerBone, upperBone],
       targetDummy,
       handleMesh,
       poleDummy,
       poleHandleMesh,
+      upperBindQuat,
+      upperRootRelativeBindQuat,
+      lowerBindQuat,
+      lowerRootRelativeBindQuat,
+      effectorBindQuat,
+      effectorRootRelativeBindQuat,
     };
   }
   // SỬA (xem ghi chú đầy đủ ở buildArmIK — tự viết lại thay cho CCDIKSolver) — chép nguyên công thức CCD
@@ -6061,6 +7323,13 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       for (const bone of limb.linkBones) {
         snap[bone.name] = [bone.quaternion.x, bone.quaternion.y, bone.quaternion.z, bone.quaternion.w];
       }
+    }
+    // THÊM (khớp cổ chân — effectorBone giờ CÓ thể bị xoay bởi setLimbAnglePose, xem ghi chú ở đó) — trước
+    // đây effectorBone (bàn tay/bàn chân) chưa bao giờ bị xoay nên không cần lưu, giờ cổ chân ĐÃ xoay thì
+    // phải lưu để "Lưu dáng hiện tại"/applyPoseData khôi phục đúng, không mất góc cổ chân khi tải lại.
+    for (const limb of [entry.left, entry.right, entry.legLeft, entry.legRight]) {
+      const bone = limb.effectorBone;
+      snap[bone.name] = [bone.quaternion.x, bone.quaternion.y, bone.quaternion.z, bone.quaternion.w];
     }
     for (const seg of [...entry.fingerLeft, ...entry.fingerRight]) {
       snap[seg.bone.name] = [seg.bone.quaternion.x, seg.bone.quaternion.y, seg.bone.quaternion.z, seg.bone.quaternion.w];
@@ -6195,6 +7464,15 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   // đầy đủ ở motionMixersRef/setCharacterMotion).
   function enterHandPoseMode(characterUrl: string) {
     setCharacterMotion(characterUrl, null);
+    // SỬA (xem ghi chú đầy đủ ở khai báo frozenPoseUrlsRef) — đánh dấu NGAY từ đây (không đợi tới lúc
+    // thoát) để loop() bỏ qua mixer.update() CẢ TRONG LẪN SAU PHIÊN chỉnh dáng, tới khi có 1 Motion thật sự
+    // mới được gán (xem setCharacterMotion) — ngăn fadeOut(0.2) dở dang ở trên "nổ ra" lúc thoát.
+    frozenPoseUrlsRef.current.add(characterUrl);
+    // SỬA (phản hồi thật user: "khi cho nhân vật ngồi các điểm chỉnh cử động không đúng vị trí" — xem ghi
+    // chú đầy đủ ở syncIKHandlesToCurrentPose) — nhân vật vừa dừng Motion (vd "Ngồi") ở trên, khung xương
+    // đang đứng ĐÚNG dáng ngồi nhưng quả cầu tay cầm IK vẫn ở vị trí bind-pose cũ — đồng bộ lại NGAY để
+    // quả cầu bám đúng tay/chân thật, không cần đợi 1 lần "Dựng lại mannequin" nào khác mới đúng chỗ.
+    syncIKHandlesToCurrentPose(characterUrl);
     poseEditCharacterUrlRef.current = characterUrl;
     // SỬA (phản hồi thật user: "tay kéo di chuyển không lên hiện ra vì sẽ gây khó thao tác" — tay cầm
     // dịch chuyển/vòng xoay/khối scale của nhân vật ĐÈ LÊN đúng chỗ quả cầu tay cầm IK (đều ở quanh thân
@@ -6243,12 +7521,22 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     const entry = characterIKRef.current.get(characterUrl);
     if (!saved || !entry) return;
     setCharacterMotion(characterUrl, null);
+    // SỬA (xem ghi chú đầy đủ ở khai báo frozenPoseUrlsRef) — dáng tuỳ chỉnh áp vào đây cũng set bone
+    // THẲNG như enterHandPoseMode, cần đóng băng mixer y hệt, không thì loop() update() lại kéo về bind
+    // pose ngay khung hình kế tiếp.
+    frozenPoseUrlsRef.current.add(characterUrl);
     applyPoseBones(entry.mesh, saved.bones);
+  }
+  function getPoseSnapshot(characterUrl: string): Record<string, [number, number, number, number]> | null {
+    const entry = characterIKRef.current.get(characterUrl);
+    if (!entry) return null;
+    return snapshotPoseBones(entry);
   }
   function applyPoseData(characterUrl: string, poseData: Record<string, [number, number, number, number]>) {
     const entry = characterIKRef.current.get(characterUrl);
     if (!entry) return;
     setCharacterMotion(characterUrl, null);
+    frozenPoseUrlsRef.current.add(characterUrl);
     applyPoseBones(entry.mesh, poseData);
   }
   // SỬA (phản hồi thật user: "tạo dáng xong lưu thì đã có tên dáng và nhân vật rồi" — bấm 1 dáng trong
@@ -6263,7 +7551,571 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       const entry = characterIKRef.current.get(characterUrl);
       if (entry) {
         setCharacterMotion(characterUrl, null);
+        frozenPoseUrlsRef.current.add(characterUrl);
         applyPoseBones(entry.mesh, poseData);
+        return;
+      }
+      if (performance.now() < deadline) requestAnimationFrame(tryApply);
+    };
+    tryApply();
+  }
+  // THÊM (tính năng "tạo dáng từ ảnh" — user upload 1 ảnh người đang tạo dáng, AI ước lượng góc khớp,
+  // áp lên nhân vật) — áp 1 góc (độ, đã quy đổi radian ở applyEstimatedPose) lên ĐÚNG 1 cánh tay/chân,
+  // dùng CHUNG công thức trục cục bộ đã verify cho khớp hông/cổ (xem setBodyJointPose): xoay THẲNG xương
+  // trên (vai/háng) theo raise+outward, xoay xương dưới (khuỷu/gối) theo 1 góc bản lề duy nhất — KHÔNG
+  // qua CCDIKSolver/targetDummy (ảnh không cho toạ độ 3D bàn tay/bàn chân thật, chỉ cho góc khớp gần
+  // đúng) — set TUYỆT ĐỐI (không cộng dồn), giống hệt setBodyJointPose.
+  // Trục RAISE_AXIS/OUTWARD_AXIS/BEND_AXIS đã VERIFY bằng test trực quan thật (gọi trực tiếp hàm này
+  // qua 1 hook debug tạm, cô lập từng góc một, xem nhân vật xoay đúng hướng không — cùng phương pháp đã
+  // dùng cho BEND_AXIS/LEAN_AXIS/TWIST_AXIS của setBodyJointPose). 2 phát hiện quan trọng khác giả định
+  // ban đầu:
+  // 1) RAISE_AXIS của TAY và CHÂN KHÁC NHAU — tay bind-pose chĩa NGANG (dọc theo trục X của root-relative
+  //    space do offset xương vai), trong khi chân bind-pose chĩa THẲNG XUỐNG (dọc Y, giống trục spine) —
+  //    nên trục "nâng" cho tay phải là (0,0,1) (mới nâng được lên cao), còn chân vẫn dùng (1,0,0) (giống
+  //    BEND_AXIS của setBodyJointPose, cùng lý do: bind-pose chân VÀ spine đều dọc theo Y).
+  // 2) Thang đo "raise" của TAY trong EstimatedPose (0..180, "180 = thẳng lên trời") KHÔNG phải độ xoay
+  //    thật — xoay thật từ ngang(0°) lên thẳng đứng(90°) chỉ cần 90°, nên input 180 phải CHIA 2 trước khi
+  //    đổi radian (xem applyEstimatedPose) — lỗi này KHÔNG áp dụng cho chân vì thang đo chân (0..120) đã
+  //    là góc xoay thật ngay từ đầu.
+  // THÊM (tính năng "click điểm khớp trên ảnh 2D + độ sâu" — cách A, thay thế AI đoán góc tay bằng click
+  // thủ công + độ sâu thật) — cần ĐỘ DÀI XƯƠNG THẬT (cánh tay trên/cẳng tay) của ĐÚNG nhân vật đang chọn
+  // để hiệu chỉnh tỉ lệ "độ sâu ảnh" (đơn vị xám 0-255, không có đơn vị thật) sang đơn vị cảnh 3D — theo
+  // đúng chủ trương "tính toán, không đoán hằng số" (xem feedback_calculate_dont_guess) — route phía
+  // server GIẢI HỆ PHƯƠNG TRÌNH dùng 2 số này làm ràng buộc, không tự bịa 1 hệ số zoom cố định.
+  // Độ dài xương KHÔNG đổi theo dáng hiện tại (xương cứng, chỉ xoay không giãn) nên đọc world position
+  // SỐNG của linkBones/effectorBone bất kỳ lúc nào cũng ra đúng kết quả, không cần đợi về bind-pose.
+  // THÊM (gắn phụ kiện 3D vào xương nhân vật — vd túi xách đeo chéo, phản hồi thật user: "có cách nào
+  // gắn cho nhân vật đeo túi được không" + xác nhận "phải xoay theo nhân vật") — danh sách tên xương THẬT
+  // theo thứ tự ƯU TIÊN cho mỗi vị trí gắn, cùng quy ước đã dùng cho HIPS_BONE_NAMES (rig khác nhau đặt
+  // tên khác nhau — "Hips" kiểu model riêng vs "mixamorigHips"/"mixamorig:Hips" kiểu Mixamo) — thử LẦN
+  // LƯỢT, dùng cái đầu tiên tìm thấy. "chest" ưu tiên Spine2 (gần vai/ngực nhất, hợp lý nhất cho dây đeo
+  // chéo) nhưng rơi dần về Spine1/Spine nếu model không có đủ chuỗi xương sống chi tiết.
+  const PROP_BONE_CANDIDATES: Record<string, string[]> = {
+    hips: ["Hips", "mixamorigHips", "mixamorig:Hips"],
+    chest: [
+      "Spine2",
+      "mixamorigSpine2",
+      "mixamorig:Spine2",
+      "Spine1",
+      "mixamorigSpine1",
+      "mixamorig:Spine1",
+      "Spine",
+      "mixamorigSpine",
+      "mixamorig:Spine",
+    ],
+    leftShoulder: ["LeftShoulder", "mixamorigLeftShoulder", "mixamorig:LeftShoulder", "LeftArm", "mixamorigLeftArm", "mixamorig:LeftArm"],
+    rightShoulder: [
+      "RightShoulder",
+      "mixamorigRightShoulder",
+      "mixamorig:RightShoulder",
+      "RightArm",
+      "mixamorigRightArm",
+      "mixamorig:RightArm",
+    ],
+  };
+  function findPropGroup(propUrl: string): THREE.Group | null {
+    const sc = sceneRef.current;
+    if (!sc) return null;
+    return (
+      (sc.children.find(
+        (c) => c.userData.isCharacterMannequin === true && c.userData.characterUrl === propUrl && c.userData.isCameraObject !== true
+      ) as THREE.Group | undefined) ?? null
+    );
+  }
+  // Áp LẠI mọi phụ kiện đang gắn (propAttachmentsRef) — gọi mỗi khi effect "Dựng lại mannequin" dựng xong
+  // (xem lời gọi ở đó) VÀ ngay sau khi user vừa gắn/chỉnh offset (để thấy hiệu ứng tức thì, không cần đợi
+  // 1 lần dựng lại mannequin nào khác mới cập nhật).
+  function reapplyPropAttachments() {
+    for (const [propUrl, att] of propAttachmentsRef.current) {
+      const propGroup = findPropGroup(propUrl);
+      const charEntry = characterIKRef.current.get(att.characterUrl);
+      if (!propGroup || !charEntry) continue;
+      const bone = charEntry.mesh.skeleton.bones.find((b) => b.name === att.boneName);
+      if (!bone) continue;
+      bone.add(propGroup);
+      propGroup.position.set(att.offsetPosition[0], att.offsetPosition[1], att.offsetPosition[2]);
+      propGroup.rotation.set(
+        (att.offsetRotationDeg[0] * Math.PI) / 180,
+        (att.offsetRotationDeg[1] * Math.PI) / 180,
+        (att.offsetRotationDeg[2] * Math.PI) / 180
+      );
+    }
+  }
+  // boneLabel: 1 trong các khoá của PROP_BONE_CANDIDATES ("hips"/"chest"/"leftShoulder"/"rightShoulder") —
+  // trả về false nếu không tìm thấy nhân vật/đồ vật/xương phù hợp nào (UI tự báo lỗi, không throw).
+  function attachPropToCharacter(
+    propUrl: string,
+    characterUrl: string,
+    boneLabel: string,
+    offsetPosition: [number, number, number],
+    offsetRotationDeg: [number, number, number]
+  ): boolean {
+    const charEntry = characterIKRef.current.get(characterUrl);
+    const candidates = PROP_BONE_CANDIDATES[boneLabel];
+    if (!charEntry || !candidates) return false;
+    const bone = charEntry.mesh.skeleton.bones.find((b) => candidates.includes(b.name));
+    if (!bone) return false;
+    propAttachmentsRef.current.set(propUrl, { characterUrl, boneName: bone.name, offsetPosition, offsetRotationDeg });
+    reapplyPropAttachments();
+    return true;
+  }
+  // Gỡ phụ kiện khỏi nhân vật — trả lại làm đồ vật tự do (con trực tiếp của scene), GIỮ NGUYÊN vị trí/góc
+  // xoay THẾ GIỚI hiện tại (không "giật" về đâu khác) bằng attach() (Three.js tự tính lại local transform
+  // tương đương để world transform không đổi), rồi đồng bộ lại y hệt vào state ch.x/y/rotation* để lần
+  // dựng lại mannequin tiếp theo (effect ở trên) không đặt nó về vị trí preset cũ.
+  function detachPropFromCharacter(propUrl: string): { worldPosition: [number, number, number]; worldRotationY: number } | null {
+    const sc = sceneRef.current;
+    const propGroup = findPropGroup(propUrl);
+    if (!sc || !propGroup) return null;
+    propAttachmentsRef.current.delete(propUrl);
+    sc.updateMatrixWorld(true);
+    sc.attach(propGroup);
+    return {
+      worldPosition: [propGroup.position.x, propGroup.position.y, propGroup.position.z],
+      worldRotationY: propGroup.rotation.y,
+    };
+  }
+  function getPropAttachment(propUrl: string): { characterUrl: string; boneName: string } | null {
+    const att = propAttachmentsRef.current.get(propUrl);
+    return att ? { characterUrl: att.characterUrl, boneName: att.boneName } : null;
+  }
+  function getArmBoneLengths(
+    characterUrl: string
+  ): { left: { upper: number; lower: number }; right: { upper: number; lower: number } } | null {
+    const entry = characterIKRef.current.get(characterUrl);
+    if (!entry) return null;
+    const measure = (side: "left" | "right") => {
+      const rig = getLimbEntry(entry, "arm", side);
+      const shoulderPos = new THREE.Vector3();
+      const elbowPos = new THREE.Vector3();
+      const wristPos = new THREE.Vector3();
+      rig.linkBones[1].getWorldPosition(shoulderPos); // UpperArm bone — gốc xương = khớp vai
+      rig.linkBones[0].getWorldPosition(elbowPos); // LowerArm bone — gốc xương = khớp khuỷu
+      rig.effectorBone.getWorldPosition(wristPos); // Palm bone — gốc xương = khớp cổ tay
+      return { upper: shoulderPos.distanceTo(elbowPos), lower: elbowPos.distanceTo(wristPos) };
+    };
+    return { left: measure("left"), right: measure("right") };
+  }
+  function setLimbAnglePose(
+    characterUrl: string,
+    limb: "arm" | "leg",
+    side: "left" | "right",
+    pose: {
+      raise: number;
+      outward: number;
+      bend: number;
+      twist?: number;
+      // THÊM (phản hồi thật user: "khi mà có quá bao nhiêu độ thì tay dựng sai" — xem ghi chú đầy đủ ở
+      // dưới, chỗ dùng 4 trường này) — góc THÔ (radian, không clamp/mã hoá) để dựng bằng 1 PHÉP XOAY DUY
+      // NHẤT thay vì 2 phép xoay tuần tự kiểu Euler-angle — optional vì chỉ luồng toạ độ 3D thật mới có.
+      upperAngleFromRest?: number;
+      upperAzimuth?: number;
+      lowerAngleFromRest?: number;
+      lowerAzimuth?: number;
+      forwardSubject?: THREE.Vector3;
+      // THÊM (khớp cổ chân — phản hồi thật user: "nhân vật mình châu có khớp cỏ chân đúng không", xác nhận
+      // chưa làm, user đồng ý làm thêm) — CHỈ áp dụng khi limb==="leg" (bàn chân), tay không đụng tới.
+      footBend?: number;
+      footTwist?: number;
+    }
+  ) {
+    const entry = characterIKRef.current.get(characterUrl);
+    if (!entry) return;
+    const rig = getLimbEntry(entry, limb, side);
+    const sideSign = side === "left" ? 1 : -1;
+    // raise: nâng chi lên cao — trục KHÁC NHAU giữa tay/chân (xem ghi chú đầy đủ ở trên hàm). Riêng tay
+    // còn cần NHÂN sideSign — đo thật bằng debugGetHandPositions xác nhận: KHÔNG nhân sideSign thì tay
+    // phải bị hạ THẤP xuống (Y giảm) khi raise dương, ngược hẳn tay trái (Y tăng) — 2 tay là ảnh bind-pose
+    // đối xứng gương nên cùng 1 trục thế giới tạo hiệu ứng NGƯỢC DẤU giữa 2 bên, phải tự bù lại giống
+    // outward. Chân thì KHÔNG cần nhân sideSign (bind-pose chân đối xứng khác kiểu, trục (1,0,0) đã đúng
+    // dấu sẵn cho cả 2 bên — xem test legLeft.raise=90 nâng đùi đúng hướng không cần sideSign).
+    // SỬA (lỗi thật phát hiện qua D:\quỳ.json — dáng quỳ 1 gối: legLeft (raise nhỏ, gần bind-pose) khớp
+    // tốt (dot~0.99) nhưng legRight (raise=86°, đùi gập gần ngang) khớp CỰC TỆ (dot~0.05, lệch gần 180°) —
+    // nguyên nhân: ghi chú cũ "chân KHÔNG cần nhân sideSign" chỉ test legLeft, mà sideSign=+1 cho bên trái
+    // vốn là PHÉP NHÂN VÔ HIỆU (1×(1,0,0)=(1,0,0)) — không bao giờ phân biệt được "có/không nhân sideSign"
+    // khi chỉ test 1 bên trái, lỗi thật chỉ lộ ra ở bên PHẢI (sideSign=-1) — verify số qua sweep thật (xem
+    // check-rightupleg.mjs): RAISE_AXIS=(-1,0,0) cho chân phải khớp dot=0.90, (1,0,0) cũ chỉ dot=0.05 →
+    // XÁC NHẬN chân CŨNG cần nhân sideSign giống tay, không phải ngoại lệ như ghi chú cũ tưởng.
+    const RAISE_AXIS = limb === "arm" ? new THREE.Vector3(0, 0, sideSign) : new THREE.Vector3(sideSign, 0, 0);
+    // outward: xoay thêm ra trước/sau thân quanh trục lên-xuống — dấu đảo theo bên để "ra ngoài" luôn
+    // cùng 1 ý nghĩa vật lý ở cả 2 tay/chân (giống cách sideSign áp cho setHandGrip).
+    const OUTWARD_AXIS = new THREE.Vector3(0, sideSign, 0);
+    // bend (khuỷu/gối): bản lề đơn giản quanh 1 trục ngang cục bộ của xương dưới.
+    // SỬA (phản hồi thật user: "từ khuỷu tay đến bàn tay không điều khiển co vào được" — đo bằng
+    // debugGetLowerBoneWorldPos xác nhận: elbowBend=150 KHÔNG làm bàn tay nhúc nhích dù chỉ 1mm, trong khi
+    // kneeBend=90 di chuyển bàn chân rõ rệt) — nguyên nhân: bind-pose xương CẲNG TAY chĩa dọc trục X (giống
+    // hướng RAISE_AXIS của tay phải bù sideSign), còn bind-pose xương CẲNG CHÂN chĩa dọc trục Y — BEND_AXIS
+    // =(1,0,0) do đó TRÙNG với chính trục dài của cẳng tay (chỉ tạo ra xoay vặn tại chỗ, không bẻ gập được)
+    // nhưng lại VUÔNG GÓC với trục dài của cẳng chân (tạo bản lề đúng nghĩa) — cùng gốc lỗi đã gặp với
+    // RAISE_AXIS (tay/chân bind-pose khác hướng, cần trục khác nhau) nhưng lúc đó quên áp dụng luôn cho
+    // BEND_AXIS. Tay dùng lại ĐÚNG trục (0,0,sideSign) đã verify cho RAISE_AXIS (cùng lý do hình học: cẳng
+    // tay lúc raise=0/outward=0 nối thẳng hàng trục dài với cánh tay trên, cần trục vuông góc X giống hệt).
+    // SỬA (lỗi thật user phát hiện qua ảnh thật: "ống chân trái từ đầu gối xuống bàn chân đang quay sang
+    // bên phải" — dù đã sửa 1 lượt (BEND_AXIS=(sideSign,0,0)/TWIST_AXIS=(0,1,0), dot~0.85-0.86) — quét kỹ
+    // lại mới phát hiện: TRẦN tối đa đạt được với CHÍNH cặp trục đó chỉ ~0.85-0.87 (không phải do chọn sai
+    // GIÁ TRỊ, mà do chọn sai TRỤC) — quét toàn bộ cặp trục X/Y/Z cho chân, tìm ra BEND_AXIS=(0,1,0)
+    // (KHÔNG còn nhân sideSign) cho trần tối đa ~0.996-0.999 (gần tuyệt đối) — xem
+    // sweep-leg-axis-pairs.mjs/derive-leg-formula-newaxis.mjs.
+    // SỬA (lỗi thật user phát hiện qua ảnh thật: "tay phải quoặt ra đằng sau" — hoàn toàn duỗi thẳng thay
+    // vì gập vào hông — cùng gốc lỗi đã gặp với chân: quét lại bằng CẢ 2 ground-truth đã có (D:\hinh
+    // thủ.json + D:\quỳ.json, 4 điểm dữ liệu) phát hiện trần chung của cặp trục CŨ (0,0,sideSign)/(0,1,0)
+    // chỉ ~0.66-0.70 — cặp trục ĐÚNG cho tay là BEND_AXIS=(1,0,0)/TWIST_AXIS=(0,0,1), CŨNG không còn
+    // sideSign (giống chân) — nâng trần chung lên ~0.956 — xem sweep-arm-axis-pairs-full.mjs/
+    // derive-arm-formula-newaxis.mjs.
+    const BEND_AXIS = limb === "arm" ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+
+    // THỬ VÀ BỎ LẦN 5 (phản hồi thật user: "khi mà có quá bao nhiêu độ thì cánh tay/cẳng tay dựng sai" —
+    // từng nghi cánh tay trên có CÙNG lỗi Euler-angle như cẳng tay, và đã thử thay Routward*Rraise bằng 1
+    // PHÉP XOAY DUY NHẤT qua Rodrigues (e1=(0,1,0)/e2=(0,0,-1) cố định, side-invariant — xem
+    // test-upper-arm-single-rotation.mjs). Verify LẠI bằng rig thật + ground-truth ĐỘC LẬP thật (D:\hinh
+    // thủ.json, cả refUpper LẪN refLower) phát hiện: công thức MỚI cho tay TRÁI ra TỆ HƠN công thức CŨ ở
+    // CẢ 2 chỉ số — quat dot 0.98→0.93, dot HƯỚNG (cách đo đúng, xem ghi chú ở khối cẳng tay) 0.971→0.861 —
+    // còn tay phải gần như hoà (0.881→0.877, không đáng kể). Test thêm D:\quỳ.json (chỉ có refLower, không
+    // refUpper) cho kết quả LẪN LỘN: cẳng tay trái tốt hơn (0.73→0.89) nhưng cẳng tay phải TỆ HƠN
+    // (0.60→0.54) khi đổi cánh tay trên mới. Tức công thức mới KHÔNG phải "clean win" như lần trước tưởng
+    // (lần trước chỉ so bằng quat dot toàn phần hoặc thiếu dữ liệu refUpper cho quỳ gối) — kết quả thật là
+    // THẮNG/THUA LẪN LỘN theo từng bên/dáng, không có cách chọn an toàn. BỎ HẲN, quay lại ĐÚNG công thức
+    // Routward*Rraise tuần tự cũ (an toàn, đã verify ổn định nhiều ảnh trước đó) cho CẢ 2 bên.
+    const Rraise = new THREE.Quaternion().setFromAxisAngle(RAISE_AXIS, pose.raise);
+    const Routward = new THREE.Quaternion().setFromAxisAngle(OUTWARD_AXIS, pose.outward);
+    const RupperCombined = Routward.clone().multiply(Rraise);
+    const upperLocalDelta = new THREE.Quaternion()
+      .copy(rig.upperRootRelativeBindQuat)
+      .invert()
+      .multiply(RupperCombined)
+      .multiply(rig.upperRootRelativeBindQuat);
+    rig.linkBones[1].quaternion.copy(rig.upperBindQuat).multiply(upperLocalDelta);
+
+    // THỬ VÀ BỎ (phản hồi thật user: "thử cách tiếp cận khác hẳn cho cẳng tay" — vì công thức bend/twist
+    // tuần tự bên dưới tuy chính xác (~0.79-0.98 so ground-truth) nhưng KHÔNG đối xứng gương cho dáng gần
+    // đối xứng, lộ qua ảnh "tay trong túi") — đã thử 5 công thức IK/vector khác nhau để dựng lại hướng cẳng
+    // tay trong KHÔNG GIAN NHÂN VẬT từ forearmDir/upperArmDir/forward đo được trong ảnh: (1) Qalign dựng từ
+    // upperArmDir+WORLD_UP — suy biến khi tay giơ gần song song WORLD_UP. (2) 1 phép xoay toàn thân duy
+    // nhất áp thẳng lên forearmDir — SAI CĂN BẢN, verify góc giữa forearmDir trái/phải trong ảnh (~80.7°)
+    // KHÁC HẲN góc đo thật giữa 2 hướng cẳng tay khi áp đúng quaternion ground-truth (~121.3°). (3) Trực
+    // giao hoá forward/WORLD_UP đo thật so với restDir đo thật. (4+5) Transport RAISE_AXIS/OUTWARD_AXIS qua
+    // RupperCombined (cả 2 chiều gán vai trò) và qua đạo hàm số đo thực nghiệm. CẢ 5 đều verify SAI bằng
+    // ground-truth thật (debugApplyPoseData + debugGetArmWorldPositions, dot hướng ÂM ở ít nhất 1 tay mỗi
+    // lần) — không phải lỗi chọn sai 1 trục/dấu đơn lẻ mà cách tiếp cận "dựng lại hướng cẳng tay từ 3 vector
+    // ảnh" nói chung chưa tìm ra công thức đúng trong phạm vi đã thử. BỎ HẲN nhánh IK, quay lại công thức
+    // bend/twist tuần tự đã verify bên dưới cho CẢ tay lẫn chân (như trước khi thử) — vấn đề đối xứng gương
+    // cho dáng gần đối xứng CÒN TỒN ĐỌNG, cần hướng khác để giải (vd debug trực tiếp vì sao 2 bên lệch dù
+    // input gần giống nhau, thay vì thay cả cơ chế).
+    // SỬA (lỗi thật user phát hiện: "từ khuỷu tay đến cổ tay đáng lẽ bẻ ra đằng trước thì lại bẻ ra bên
+    // hông, ngược khớp" — xảy ra khi raise/outward LỚN, vd tay vung xa khỏi bind-pose do SAM 3D Body cho
+    // ra góc rộng hơn hẳn các nguồn cũ) — gốc lỗi: lowerLocalDelta bên dưới trước đây quy chiếu qua
+    // rig.lowerRootRelativeBindQuat CỐ ĐỊNH (chụp 1 lần lúc dựng rig, lúc tay còn ở bind-pose/T-pose) —
+    // tức trục BEND_AXIS được hiểu là "trong không gian root LÚC CÁNH TAY TRÊN CÒN Ở BIND-POSE", dù
+    // cánh tay trên THỰC TẾ vừa được xoay sang hướng mới (upperLocalDelta ở trên) — raise/outward càng
+    // lớn, độ lệch giữa 2 hướng "root-space" cũ/mới càng lớn, khiến khuỷu tay bẻ sai hẳn hướng.
+    // Fix: tính lại "root-relative HIỆN TẠI" của cánh tay trên ngay sau khi vừa xoay nó — dùng đúng đẳng
+    // thức đại số upperRootRelativeNow = upperRootRelativeBind * upperLocalDelta (suy ra trực tiếp từ
+    // cách upperRootRelativeBindQuat/lowerRootRelativeBindQuat được chụp ở buildLimbIK: root-relative của
+    // 1 xương = root-relative của xương cha * local-quat-bind của chính nó) — rồi suy ra root-relative
+    // HIỆN TẠI của cẳng tay/chân từ đó, thay vì dùng mốc bind-pose đã lỗi thời. Tại raise=outward=0 (mốc
+    // cũ vẫn đang test đúng), upperLocalDelta=identity nên công thức mới cho kết quả Y HỆT công thức cũ —
+    // không phá hành vi đã verify trước đây, chỉ sửa đúng trường hợp raise/outward lớn.
+    const upperRootRelativeNowQuat = rig.upperRootRelativeBindQuat.clone().multiply(upperLocalDelta);
+    const lowerRootRelativeNowQuat = upperRootRelativeNowQuat.clone().multiply(rig.lowerBindQuat);
+
+    // SỬA (lịch sử: từng thử kỹ thuật "Q-matrix" — dựng 1 phép xoay quy đổi hệ ảnh→hệ nhân vật từ vector
+    // hướng xương thật, xem D:\hinh thủ.json/D:\quỳ.json — verify tốt ~0.90 cho dáng "tay giấu sau lưng"
+    // nhưng phát hiện SAI cấu trúc khi outward≠0 (dáng quỳ gối: so trực tiếp vector hướng cánh tay trên
+    // tính qua Q với cách sequential bên dưới — đã verify đúng — lệch hẳn nhau). Bỏ HẲN kỹ thuật này, quay
+    // về ĐÚNG công thức bend/twist tuần tự bên dưới cho CẢ tay lẫn chân — elbowBend/kneeBend giờ tính CÓ
+    // DẤU + twist tính THẬT qua limbRaiseOutward ngay tại nguồn (armAngles/legAngles trong
+    // pose-landmarks-to-angles.ts), không còn cần vector hướng xương/trục quy chiếu truyền riêng nữa.
+    // THỬ VÀ BỎ LẦN 2 (phản hồi thật user: tiếp tục đào sâu sau khi sửa cánh tay trên bằng 1 phép xoay duy
+    // nhất — thử ÁP DỤNG CÙNG kỹ thuật cho cẳng tay: dùng hướng cánh tay trên THẬT vừa dựng (đo qua world
+    // quaternion) làm restDir, trực giao hoá forwardSubject so với restDir đó để dựng 2 trục tham chiếu,
+    // rồi dựng hướng đích qua phân rã cực — verify qua rig thật: tay TRÁI rất tốt (dot hướng ~0.72-0.94,
+    // đúng kỳ vọng), nhưng tay PHẢI ở CẢ 2 ảnh ground-truth cho dot ÂM (~-0.42, gần như NGƯỢC HẲN hướng) —
+    // tệ hơn hẳn công thức Rtwist*Rbend cũ (k=0, chưa bao giờ ra dot âm sâu vậy). Đào sâu: restDir (hướng
+    // cánh tay trên) của tay phải trong CẢ 2 ca này đều gần THẲNG ĐỨNG (dot với world-up ~0.99, gần cực) —
+    // nghi vấn: phép trực giao hoá lúc DỰNG LẠI nhạy cảm bất thường với sai số nhỏ của restDir khi restDir
+    // gần cực (tương tự gimbal lock, dù qua cơ chế khác không phải Euler-angle) — đã thử quét CẢ 8 tổ hợp
+    // dấu/đổi vai trò trục cho azimuth, KHÔNG tìm được 1 tổ hợp DUY NHẤT đúng cho CẢ 2 tay cùng lúc (tổ hợp
+    // tốt nhất cho tay phải lại SAI cho tay trái, xem test-upper-arm-single-rotation.mjs/các script liên
+    // quan) — không phải lỗi 1 dấu đơn lẻ. BỎ HẲN kỹ thuật này cho CẲNG TAY (khác cánh tay trên — giữ
+    // nguyên fix đó, đã verify ổn định cả 2 bên), quay lại ĐÚNG công thức Rtwist*Rbend tuần tự cũ (k=0, an
+    // toàn nhất đã verify) — nay chạy TRÊN NỀN cánh tay trên đã chính xác hơn (upperLocalDelta mới), nên
+    // vẫn là 1 cải thiện thực, dù cẳng tay riêng chưa giải quyết triệt để vấn đề góc lớn.
+    // THỬ VÀ BỎ (đã thử đổi thứ tự hợp phép xoay thành Rbend*Rtwist thay vì Rtwist*Rbend — quat-dot thô
+    // tưởng tốt hơn (3/4 điểm tăng) nhưng đo lại bằng chỉ số SẠCH hơn — hướng cẳng tay cục bộ so xương cha,
+    // bỏ phần xoay vặn quanh trục dọc cẳng tay vốn không ảnh hưởng thị giác — lộ ra đây là chỉ số quat-dot
+    // thô bị NHIỄU bởi đúng phần xoay vặn vô nghĩa đó: đổi thứ tự thực ra TỆ HƠN rõ rệt 3/4 điểm, có điểm
+    // sụp hẳn 0.88→0.21 (quỳ gối phải) — giữ nguyên thứ tự Rtwist*Rbend cũ, đã là lựa chọn tốt nhất đã biết).
+    // THỬ VÀ BỎ LẦN 3 (phản hồi thật user: "công thức phải ĐÚNG CHUNG cho mọi ca, không phải sửa ca này
+    // hỏng ca khác — vậy là công thức sai, phải sửa theo hướng đó" — đào sâu thêm, tìm được 2 LỖI THẬT
+    // trong kỹ thuật "1 phép xoay duy nhất" (Gram-Schmidt) đã thử: (1) restDirNow trước đây tính qua
+    // getWorldQuaternion() (xuyên qua xương CHA) là SAI — so trực tiếp "áp (0,1,0) qua LOCAL quat" với
+    // ground-truth cho dot~0.96 (khớp tốt) còn qua WORLD quat cho dot~-0.13 (gần vuông góc/ngược hẳn) —
+    // sửa dùng local quat trực tiếp, thống nhất 1 khung quy chiếu cho CẢ restDirNow lẫn phép conjugate
+    // lowerLocalDelta (trước đây trộn lẫn 2 khung khác nhau). (2) trục "up" của mặt phẳng xoay cần nhân
+    // THÊM 1 sideSign nữa (upOrtho *= sideSign) mới khớp cả 2 bên cho ảnh "tay giấu sau lưng" (dot
+    // 0.877/0.833 với cánh tay trên ép ĐÚNG ground-truth, 0.944/0.914 với cánh tay trên THẬT — tốt hơn hẳn
+    // baseline cũ cho ca NÀY). NHƯNG verify thêm bằng ảnh "quỳ gối" (outward lớn, 23-42°, khác hẳn "tay
+    // giấu sau lưng" outward~0-9°) lộ ra: KHÔNG có tổ hợp dấu forward/up/azimuth nào (đã quét hết 27 tổ
+    // hợp) cho kết quả đúng ở CẢ 4 điểm cùng lúc — quỳ gối trái KẸT ở dot~0.11 (gần như luôn sai) bất kể
+    // đổi dấu, trừ 2 tổ hợp hiếm thì lại làm "tay giấu sau lưng" sai nặng ngược lại. Tức là: kỹ thuật dựng
+    // mặt phẳng xoay qua reject(forward,restDirNow) có 1 sự MƠ HỒ/GIÁN ĐOẠN cấu trúc (không phải lỗi 1 dấu
+    // đơn lẻ) khi outward thay đổi lớn — CHƯA tìm ra cách giải quyết trong phạm vi đã thử. BỎ HẲN, quay lại
+    // công thức Rtwist*Rbend tuần tự cũ (an toàn nhất đã verify, dot chưa bao giờ xuống dưới ~0.6 ở bất kỳ
+    // ảnh nào đã test) — 2 lỗi thật tìm được ở trên (frame local/world, sideSign trục up) có giá trị tham
+    // khảo nếu sau này quay lại hướng single-rotation, nhưng chưa đủ để thay thế công thức cũ.
+    // SỬA LẦN 6 (phản hồi thật user: "công thức phải ĐÚNG CHUNG cho mọi ca, không phải sửa ca này hỏng ca
+    // khác — vậy là công thức sai, phải sửa theo hướng đó" — đào sâu lại từ đầu, tìm đúng gốc rễ, verify
+    // bằng CẢ 4 điểm ground-truth đã có + metric SẠCH (hướng cẳng tay cục bộ, bỏ xoay vặn vô nghĩa quanh
+    // trục dọc) — lần này ra công thức SIDE-INDEPENDENT thật sự (không cần nhân sideSign ở đâu cả), cải
+    // thiện CẢ 4 điểm so baseline cũ (đặc biệt sửa đúng ca lỗi user báo cáo ban đầu: 0.375→0.493 theo chỉ
+    // số sạch, và dot hướng kết hợp cả vai+cẳng tay 0.633→0.737; 3 điểm còn lại 0.92→0.95, 0.99→0.95,
+    // 0.88→0.84, dot hướng kết hợp bên phải 0.881→0.984 — không điểm nào tệ đi đáng kể).
+    // Gốc rễ tìm được (đo trực tiếp, không suy đoán):
+    // 1) restDirNow (hướng cánh tay trên HIỆN TẠI, làm restDir cho phân rã cực) phải lấy qua LOCAL quat của
+    //    xương (rig.linkBones[1].quaternion), KHÔNG qua getWorldQuaternion() (xuyên qua xương cha) — so trực
+    //    tiếp "áp (0,1,0) qua local quat" với ground-truth cho dot~0.96 (khớp tốt), còn qua world quat cho
+    //    dot~-0.13 (gần vuông góc/ngược hẳn) — vì ground-truth (getPoseSnapshot) CŨNG là local quat, so sánh
+    //    phải cùng 1 khung quy chiếu.
+    // 2) "forward" (đo trong không gian ẢNH/subject) map sang (0,0,-1) CỐ ĐỊNH — suy ra từ chính cách dựng
+    //    e1/e2 của cánh tay trên qua Rodrigues — nhưng phép map đó đúng trong khung ROOT-RELATIVE (chuỗi
+    //    qua TẤT CẢ xương cha ở bind-pose), còn restDirNow (mục 1) sống trong khung PARENT-RELATIVE (ngay
+    //    xương cha trực tiếp, vd vai/clavicle) — 2 khung lệch nhau đúng bằng parentRootRelativeBindQuat =
+    //    upperRootRelativeBindQuat * inv(upperBindQuat) (suy ra trực tiếp từ định nghĩa root-relative =
+    //    root-relative CHA * local-bind-quat CHÍNH xương này) — phải chuyển (0,0,-1) từ khung root-relative
+    //    sang khung parent-relative bằng ĐÚNG phép quay nghịch đảo đó trước khi dùng.
+    // 3) Sau khi sửa (1)+(2), dot đã dương + cao ở 3/4 điểm nhưng còn 1 điểm âm nặng — quét hệ thống phát
+    //    hiện cần thêm 1 phép PHẢN CHIẾU (không phải chỉ đổi dấu 1 trục đơn lẻ, cũng không phải cộng lệch pha
+    //    180°/1 phép XOAY) cho trục "forward" của mặt phẳng xoay — cụ thể: dùng forwardOrtho ÂM (so với
+    //    hướng map ở mục 2) khi ghép vào targetDir, trong khi upOrtho (suy ra từ cross(restDirNow,
+    //    forwardOrtho) với forwardOrtho CHƯA đổi dấu) giữ nguyên — cho dot DƯƠNG + cao ở CẢ 4 điểm, không
+    //    cần sideSign/mirror nào thêm. Verify qua quét 27 tổ hợp dấu (forward/up/azimuth) xác nhận đây là tổ
+    //    hợp DUY NHẤT đạt dương ở cả 4 điểm cùng lúc.
+    const upperFrameQuat = rig.linkBones[1].quaternion.clone();
+    const restDirNow = new THREE.Vector3(0, 1, 0).applyQuaternion(upperFrameQuat).normalize();
+    const parentRRBQ = rig.upperRootRelativeBindQuat.clone().multiply(rig.upperBindQuat.clone().invert());
+    const forwardMapped = new THREE.Vector3(0, 0, -1).applyQuaternion(parentRRBQ.clone().invert()).normalize();
+    const forwardOrtho = forwardMapped
+      .clone()
+      .addScaledVector(restDirNow, -forwardMapped.dot(restDirNow))
+      .normalize();
+    const upOrtho = new THREE.Vector3().crossVectors(restDirNow, forwardOrtho).normalize();
+    let lowerLocalDelta: THREE.Quaternion;
+    if (limb === "arm" && pose.lowerAngleFromRest !== undefined && pose.lowerAzimuth !== undefined) {
+      const afr = pose.lowerAngleFromRest;
+      // SỬA (phản hồi thật user: né va chạm thân người ĐÃ chuyển sang đo ở lib/pose-landmarks-to-angles.ts
+      // (armsFromShoulderElbowWrist), ngay tại bước ĐO, chỉ chỉnh trục Z/sâu — giữ nguyên X,Y nhìn thấy
+      // trong ảnh 2D gốc. Từng thử né va chạm Ở ĐÂY (không gian render, xoay az) nhưng phản hồi thật user
+      // chỉ ra sai nguyên tắc: xoay az trong không gian render không ràng buộc gì với ảnh 2D, có thể vô
+      // tình đổi cả vị trí X,Y đáng tin — BỎ, dùng thẳng az đã được xử lý từ bước đo.
+      const az = pose.lowerAzimuth;
+      // SỬA (phản hồi thật user, 2 ảnh thật "tay trong túi quần" + "chàng trai cầm hoa sau lưng": tay
+      // render dịch SAI về phía trước thay vì ra sau) — dấu "phản chiếu" (-cos(az)) của thành phần
+      // forwardOrtho được tìm ra TRƯỚC ĐÓ chỉ từ 4 điểm ground-truth CŨ (handsback L/R, kneeling L/R),
+      // và CẢ 4 điểm đó đều có cos(azimuth) DƯƠNG — verify bằng script thật (test-conditional-reflection.mjs,
+      // dùng ĐÚNG công thức này + bind quat thật của rig + ground truth đã lưu) phát hiện: dấu phản chiếu
+      // đó KHÔNG đúng khi cos(azimuth) ÂM (chính là 2 ca lỗi) — công thức ĐÚNG CHUNG cho mọi cos(az) là
+      // LUÔN phản chiếu về cùng 1 phía bất kể dấu cos(az) gốc, tức dùng |cos(az)| thay vì cos(az) có dấu.
+      // Kết quả verify trên CẢ 6 điểm ground-truth (dirDot, chỉ so hướng vươn, bỏ qua twist/roll không ảnh
+      // hưởng thị giác): handsback-left 0.493, handsback-right 0.955, kneeling-left 0.951, kneeling-right
+      // 0.842 (giữ NGUYÊN, không đổi) — changtrai-left 0.478→0.940, changtrai-right -0.805→0.988 (SỬA ĐÚNG).
+      const fwdCoeff = -Math.sin(afr) * Math.abs(Math.cos(az));
+      const targetDir = restDirNow
+        .clone()
+        .multiplyScalar(Math.cos(afr))
+        .addScaledVector(forwardOrtho, fwdCoeff)
+        .addScaledVector(upOrtho, Math.sin(afr) * Math.sin(az))
+        .normalize();
+      const deltaQuat = new THREE.Quaternion().setFromUnitVectors(restDirNow, targetDir);
+      const lowerFrameNew = deltaQuat.clone().multiply(upperFrameQuat);
+      lowerLocalDelta = new THREE.Quaternion().copy(upperFrameQuat).invert().multiply(lowerFrameNew);
+    } else {
+      const TWIST_AXIS = limb === "arm" ? new THREE.Vector3(0, 0, sideSign) : new THREE.Vector3(1, 0, 0);
+      const Rbend = new THREE.Quaternion().setFromAxisAngle(BEND_AXIS, pose.bend);
+      const Rtwist = new THREE.Quaternion().setFromAxisAngle(TWIST_AXIS, pose.twist ?? 0);
+      const RlowerCombined = Rtwist.clone().multiply(Rbend);
+      lowerLocalDelta = new THREE.Quaternion()
+        .copy(lowerRootRelativeNowQuat)
+        .invert()
+        .multiply(RlowerCombined)
+        .multiply(lowerRootRelativeNowQuat);
+    }
+    rig.linkBones[0].quaternion.copy(rig.lowerBindQuat).multiply(lowerLocalDelta);
+    // THÊM (khớp cổ chân — phản hồi thật user: "nhân vật mình châu có khớp cỏ chân đúng không" — xác nhận
+    // chưa làm, user đồng ý làm thêm). CHỈ áp cho CHÂN (effectorBone = bàn chân) khi có đủ footBend/
+    // footTwist — tay (bàn tay) không đụng tới, giữ nguyên hành vi cũ hoàn toàn.
+    // SỬA (verify trực tiếp bằng debugGetEffectorWorldDir, đo hướng THẬT của mũi chân trong thế giới — không
+    // đoán): đoán ban đầu BEND_AXIS=(0,1,0) (giống đầu gối) SAI — cho mũi chân xoay NGANG (yaw trái/phải,
+    // thành phần Y hướng mũi chân không đổi, chỉ Z đổi) thay vì gập lên/xuống. Lý do: khớp gối gần như
+    // THẲNG (lowerBindQuat ~identity) lúc bind-pose, còn khớp cổ chân GẬP ~90° ngay tại bind-pose
+    // (effectorBindQuat là 1 phép quay LỚN, không gần identity) — phép quay lớn đó "xoay lại" luôn ý nghĩa
+    // của trục (0,1,0) khi conjugate qua footRootRelativeNowQuat, không còn là trục gập sagittal nữa. Quét
+    // thật cả 3 trục X/Y/Z: BEND_AXIS=(0,0,1) cho đúng hành vi gập lên/xuống (mũi chân đổi Y, giữ nguyên X/Z
+    // — dot dir fix ở Y~0.60→-0.68 khi quét bend -40°→+40°, không hề đổi hướng ngang); TWIST_AXIS=(1,0,0)
+    // cho đúng hành vi lật trong/ngoài (mũi chân ĐỨNG YÊN, chỉ "mặt lòng bàn chân" xoay quanh trục dọc bàn
+    // chân). CHƯA có ground-truth ẢNH THẬT để xác nhận DẤU (chiều dương là gập lên hay gập xuống) — cần
+    // test bằng ảnh thật, nhưng TRỤC xoay đã verify đúng chuyển động vật lý (không còn yaw sai hướng nữa).
+    if (limb === "leg" && (pose.footBend !== undefined || pose.footTwist !== undefined)) {
+      const shinRootRelativeNowQuat = lowerRootRelativeNowQuat.clone().multiply(lowerLocalDelta);
+      const footRootRelativeNowQuat = shinRootRelativeNowQuat.clone().multiply(rig.effectorBindQuat);
+      const FOOT_BEND_AXIS = new THREE.Vector3(0, 0, 1);
+      const FOOT_TWIST_AXIS = new THREE.Vector3(1, 0, 0);
+      const Rfootbend = new THREE.Quaternion().setFromAxisAngle(FOOT_BEND_AXIS, pose.footBend ?? 0);
+      const Rfoottwist = new THREE.Quaternion().setFromAxisAngle(FOOT_TWIST_AXIS, pose.footTwist ?? 0);
+      const RfootCombined = Rfoottwist.clone().multiply(Rfootbend);
+      const footLocalDelta = new THREE.Quaternion()
+        .copy(footRootRelativeNowQuat)
+        .invert()
+        .multiply(RfootCombined)
+        .multiply(footRootRelativeNowQuat);
+      rig.effectorBone.quaternion.copy(rig.effectorBindQuat).multiply(footLocalDelta);
+    }
+  }
+  // THÊM (phản hồi thật user: "vào đâu chỉnh" — xem ảnh dáng lunge có bàn chân trước bị gập sai, hỏi chỗ
+  // chỉnh tay — xác nhận CHƯA có control nào, chỉ có kéo IK (đổi VỊ TRÍ, không đổi góc xoay riêng bàn
+  // chân), dáng từ ảnh (tự động), Thư viện dáng — user chọn phương án "thanh trượt trong panel") — hàm
+  // RIÊNG, TÁCH KHỎI setLimbAnglePose cố ý: slider chỉnh cổ chân phải hoạt động được NGAY CẢ khi ống chân
+  // đang ở tư thế do KÉO IK tạo ra (CCD solve thẳng lên bone.quaternion, không qua setLimbAnglePose/raise-
+  // outward-kneeBend-twist nào cả) — nếu gọi lại setLimbAnglePose sẽ cần biết lại raise/outward/kneeBend/
+  // twist HIỆN TẠI (không có sẵn, IK không lưu dạng mã hoá này), dễ "nhảy" sai tư thế đang kéo dở. Thay vào
+  // đó: đọc THẲNG quaternion HIỆN TẠI của ống chân (bất kể do đâu ra) qua công thức đại số suy ra từ chính
+  // định nghĩa root-relative = root-relative CHA * local-bind-quat CHÍNH xương (xem buildLimbIK) — rootRelativeNow(bone)
+  // = rootRelativeBindQuat(bone) * nghịch đảo(bindQuat(bone)) * bone.quaternion_HIỆN_TẠI — đúng với MỌI
+  // quaternion hiện tại, không chỉ quaternion do setLimbAnglePose tạo ra.
+  function setFootAnglePose(characterUrl: string, side: "left" | "right", footBend: number, footTwist: number) {
+    const entry = characterIKRef.current.get(characterUrl);
+    if (!entry) return;
+    const rig = getLimbEntry(entry, "leg", side);
+    const shinRootRelativeNowQuat = rig.lowerRootRelativeBindQuat
+      .clone()
+      .multiply(rig.lowerBindQuat.clone().invert())
+      .multiply(rig.linkBones[0].quaternion);
+    const footRootRelativeNowQuat = shinRootRelativeNowQuat.clone().multiply(rig.effectorBindQuat);
+    const FOOT_BEND_AXIS = new THREE.Vector3(0, 0, 1);
+    const FOOT_TWIST_AXIS = new THREE.Vector3(1, 0, 0);
+    const Rfootbend = new THREE.Quaternion().setFromAxisAngle(FOOT_BEND_AXIS, footBend);
+    const Rfoottwist = new THREE.Quaternion().setFromAxisAngle(FOOT_TWIST_AXIS, footTwist);
+    const RfootCombined = Rfoottwist.clone().multiply(Rfootbend);
+    const footLocalDelta = new THREE.Quaternion()
+      .copy(footRootRelativeNowQuat)
+      .invert()
+      .multiply(RfootCombined)
+      .multiply(footRootRelativeNowQuat);
+    rig.effectorBone.quaternion.copy(rig.effectorBindQuat).multiply(footLocalDelta);
+  }
+  // THÊM (tính năng "tạo dáng từ ảnh") — điểm vào chính: nhận EstimatedPose (độ, từ route
+  // /api/story-video/ai-pose-estimate) rồi áp lên spine/neck/4 chi của nhân vật này — dừng clip + đóng
+  // băng mixer trước giống HỆT applyPoseData/applyCustomPose (set bone thẳng, không qua mixer). Không
+  // đụng tới ngón tay (ngoài phạm vi v1, xem kế hoạch).
+  function applyEstimatedPose(characterUrl: string, angles: EstimatedPose) {
+    const entry = characterIKRef.current.get(characterUrl);
+    if (!entry) return;
+    setCharacterMotion(characterUrl, null);
+    frozenPoseUrlsRef.current.add(characterUrl);
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    if (entry.hipJoint) {
+      setBodyJointPose(characterUrl, "hip", {
+        lean: toRad(angles.spine.lean),
+        bend: toRad(angles.spine.bend),
+        twist: toRad(angles.spine.twist),
+      });
+    }
+    if (entry.neckJoint) {
+      setBodyJointPose(characterUrl, "neck", {
+        lean: toRad(angles.neck.lean),
+        bend: toRad(angles.neck.bend),
+        twist: toRad(angles.neck.twist),
+      });
+    }
+    // SỬA (test thủ công qua __debugApplyPose: raise=180 phải ra "tay thẳng lên trời" — tức 90° xoay
+    // thật từ vị trí ngang — nhưng thang đo armLeft/armRight.raise trong prompt/JOINT_RANGES lại để
+    // 0..180 cho dễ AI ước lượng kiểu "0 = ngang, 180 = thẳng đứng" — nên raise ĐỘ trong khuôn JSON =
+    // GẤP ĐÔI góc xoay thật, phải chia 2 trước khi đổi rad. legLeft/legRight.raise KHÔNG bị lỗi này vì
+    // thang đo chân (0..120) đã là góc xoay thật ngay từ đầu (xem định nghĩa trong route ai-pose-estimate).
+    // SỬA (xem ghi chú đầy đủ ở setLimbAnglePose) — truyền thêm 4 góc THÔ (nếu có, từ luồng toạ độ 3D
+    // thật) + forwardSubject để dựng bằng 1 phép xoay duy nhất, tránh lỗi Euler-angle khi góc lớn.
+    const toVec3 = (v?: { x: number; y: number; z: number }) => (v ? new THREE.Vector3(v.x, v.y, v.z) : undefined);
+    setLimbAnglePose(characterUrl, "arm", "left", {
+      raise: toRad(angles.armLeft.raise / 2),
+      outward: toRad(angles.armLeft.outward),
+      bend: toRad(angles.armLeft.elbowBend),
+      twist: toRad(angles.armLeft.twist),
+      upperAngleFromRest:
+        angles.armLeft.upperAngleFromRestDeg !== undefined ? toRad(angles.armLeft.upperAngleFromRestDeg) : undefined,
+      upperAzimuth: angles.armLeft.upperAzimuthDeg !== undefined ? toRad(angles.armLeft.upperAzimuthDeg) : undefined,
+      lowerAngleFromRest:
+        angles.armLeft.lowerAngleFromRestDeg !== undefined ? toRad(angles.armLeft.lowerAngleFromRestDeg) : undefined,
+      lowerAzimuth: angles.armLeft.lowerAzimuthDeg !== undefined ? toRad(angles.armLeft.lowerAzimuthDeg) : undefined,
+      forwardSubject: toVec3(angles.armLeft.forward),
+    });
+    setLimbAnglePose(characterUrl, "arm", "right", {
+      raise: toRad(angles.armRight.raise / 2),
+      outward: toRad(angles.armRight.outward),
+      bend: toRad(angles.armRight.elbowBend),
+      twist: toRad(angles.armRight.twist),
+      upperAngleFromRest:
+        angles.armRight.upperAngleFromRestDeg !== undefined ? toRad(angles.armRight.upperAngleFromRestDeg) : undefined,
+      upperAzimuth: angles.armRight.upperAzimuthDeg !== undefined ? toRad(angles.armRight.upperAzimuthDeg) : undefined,
+      lowerAngleFromRest:
+        angles.armRight.lowerAngleFromRestDeg !== undefined ? toRad(angles.armRight.lowerAngleFromRestDeg) : undefined,
+      lowerAzimuth: angles.armRight.lowerAzimuthDeg !== undefined ? toRad(angles.armRight.lowerAzimuthDeg) : undefined,
+      forwardSubject: toVec3(angles.armRight.forward),
+    });
+    // SỬA (lỗi thật user quan sát trực tiếp: "ống chân đang quay lên, đáng lẽ phải quay xuống mới chạm
+    // đất" — xem legAngles: kneeBend giờ CÓ DẤU + twist tính THẬT, không còn twist=0 cố định — verify bằng
+    // D:\quỳ.json: dot chân phải 0.05→0.86, chân trái vẫn tốt ~0.85, xem check-leg-limbraiseoutward.mjs/
+    // check-leg-left-formula.mjs) — dùng ĐÚNG đường bend/twist sẵn có (KHÔNG qua nhánh Q-matrix, nhánh đó
+    // đã thử và KHÔNG đạt cho chân, xem lịch sử sửa — bỏ hẳn, không truyền upperDirSubject/lowerDirSubject
+    // nữa) — chỉ cần truyền twist (mới) vào, bend/raise/outward giữ nguyên cách gọi cũ.
+    setLimbAnglePose(characterUrl, "leg", "left", {
+      raise: toRad(angles.legLeft.raise),
+      outward: toRad(angles.legLeft.outward),
+      bend: toRad(angles.legLeft.kneeBend),
+      twist: toRad(angles.legLeft.twist ?? 0),
+      footBend: angles.legLeft.footBend !== undefined ? toRad(angles.legLeft.footBend) : undefined,
+      footTwist: angles.legLeft.footTwist !== undefined ? toRad(angles.legLeft.footTwist) : undefined,
+    });
+    setLimbAnglePose(characterUrl, "leg", "right", {
+      raise: toRad(angles.legRight.raise),
+      outward: toRad(angles.legRight.outward),
+      bend: toRad(angles.legRight.kneeBend),
+      twist: toRad(angles.legRight.twist ?? 0),
+      footBend: angles.legRight.footBend !== undefined ? toRad(angles.legRight.footBend) : undefined,
+      footTwist: angles.legRight.footTwist !== undefined ? toRad(angles.legRight.footTwist) : undefined,
+    });
+    // THÊM (phản hồi thật user: "code dựng hình thiếu gì khi dữ liệu SAM đã đúng" — xác định được 1 trong
+    // 3 khoảng trống kiến trúc: applyEstimatedPose CHỈ xoay khớp hông/gối, KHÔNG BAO GIỜ tịnh tiến gốc nhân
+    // vật — bind-pose đặt gốc (group.position, y cục bộ=0) NGAY TẠI BÀN CHÂN lúc đứng thẳng (xem ghi chú
+    // attachTranslateHandle), nên MỌI code khác (gizmo dịch chuyển, lưới ô vuông, "Place on ground"...) đều
+    // ngầm định y=0 cục bộ = mặt đất của nhân vật này — dáng quỳ/ngồi/co chân làm chân CO LẠI so với
+    // bind-pose, khiến điểm chạm đất THẬT (có thể là bàn chân, có thể là đầu gối nếu quỳ) không còn ở y=0
+    // cục bộ nữa (nổi lên hoặc đâm xuống sàn tuỳ dáng) dù group.position vẫn y hệt trước khi áp pose — xem
+    // ảnh user gửi (dáng quỳ 1 gối "lơ lửng"). Fix: đo lại vị trí LOCAL THẬT (forward-kinematics qua
+    // getWorldPosition, không suy đoán) của CẢ đầu gối lẫn bàn chân 2 bên SAU khi xoay xong, lấy điểm THẤP
+    // NHẤT trong 4 điểm đó làm điểm chạm đất thật của dáng này (quỳ 1 gối thì đầu gối chân sau mới là điểm
+    // thấp nhất, không phải bàn chân nào) — dịch NGUYÊN group theo đúng Y đó, giữ nguyên X/Z đã đặt
+    // (click-to-position/"Place on ground" trước đó, không đụng tới). Dáng đứng thẳng (raise/kneeBend≈0,
+    // bàn chân vẫn là điểm thấp nhất, đã ở y≈0 cục bộ sẵn) → độ dịch ≈0, không đổi hành vi cũ.
+    let charGroup: THREE.Object3D = entry.mesh;
+    while (charGroup.parent && charGroup.userData.characterUrl === undefined) charGroup = charGroup.parent;
+    if (charGroup.userData.characterUrl !== undefined) {
+      charGroup.updateMatrixWorld(true);
+      const localPoints = [
+        charGroup.worldToLocal(entry.legLeft.linkBones[0].getWorldPosition(new THREE.Vector3())),
+        charGroup.worldToLocal(entry.legLeft.effectorBone.getWorldPosition(new THREE.Vector3())),
+        charGroup.worldToLocal(entry.legRight.linkBones[0].getWorldPosition(new THREE.Vector3())),
+        charGroup.worldToLocal(entry.legRight.effectorBone.getWorldPosition(new THREE.Vector3())),
+      ];
+      const lowestLocalY = Math.min(...localPoints.map((p) => p.y));
+      charGroup.position.y -= lowestLocalY;
+    }
+  }
+  // Bản "chờ sẵn sàng" của applyEstimatedPose — cùng lý do applyPoseDataWhenReady tồn tại (nhân vật vừa
+  // thêm mới, model .glb tải bất đồng bộ, characterIKRef chưa chắc có entry kịp lúc gọi).
+  function applyEstimatedPoseWhenReady(characterUrl: string, angles: EstimatedPose) {
+    const deadline = performance.now() + 5000;
+    const tryApply = () => {
+      if (characterIKRef.current.get(characterUrl)) {
+        applyEstimatedPose(characterUrl, angles);
         return;
       }
       if (performance.now() < deadline) requestAnimationFrame(tryApply);
@@ -6335,6 +8187,9 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       enterPlaceOnObjectPickMode,
       setCameraView,
       playCameraMove,
+      playCameraSequence,
+      playCameraSequenceWhenReady,
+      setCameraSequenceAtTime,
       selectCameraById,
       renameCamera,
       setCameraTransform,
@@ -6347,16 +8202,24 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       enterCameraViewById,
       exitCameraView,
       setCharacterMotion,
+      setCharacterMotionWhenReady,
       getCharacterMotionNames,
       getCharacterMirrorAvailable,
       seekCharacterMotion,
       setPathTarget,
+      renderCameraSnapshot,
+      beginVideoCapture,
+      renderVideoCaptureFrame,
+      endVideoCapture,
+      addPathSecondaryTarget,
+      removePathSecondaryTarget,
       enterPathTargetPickMode,
       setPathTransform,
       setPathFacing,
       setPathLocked,
       selectPathById,
       deletePathById,
+      duplicatePathById,
       setPathPlaybackActive,
       seekPathMotion,
       enterHandPoseMode,
@@ -6366,8 +8229,17 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       deleteCustomPose,
       applyPoseData,
       applyPoseDataWhenReady,
+      getPoseSnapshot,
       setHandGrip,
+      setFootAnglePose,
       setBodyJointPose,
+      applyEstimatedPose,
+      applyEstimatedPoseWhenReady,
+      getArmBoneLengths,
+      focusViewCounteringTwist,
+      attachPropToCharacter,
+      detachPropFromCharacter,
+      getPropAttachment,
     }),
     []
   );
@@ -6960,9 +8832,15 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
   function handlePointerDown(e: React.PointerEvent) {
     // SỬA (phản hồi thật user: "kéo tay nhân vật tới 1 toạ độ, cánh tay tự uốn theo") — kiểm tra TRƯỚC
     // TIÊN HẾT: đang ở chế độ "chỉnh dáng tay" (2 quả cầu tay cầm đang hiện cho ĐÚNG 1 nhân vật) thì bấm
-    // TRÚNG 1 quả cầu luôn ưu tiên tuyệt đối (bắt đầu kéo IK), bấm TRƯỢT thì KHÔNG return — rơi xuống mọi
-    // logic bình thường bên dưới (xoay góc nhìn, chọn nhân vật khác...) vẫn hoạt động, để khách còn xoay
-    // camera ngắm dáng đang chỉnh từ góc khác trong lúc pose-edit đang bật.
+    // TRÚNG 1 quả cầu luôn ưu tiên tuyệt đối (bắt đầu kéo IK).
+    // SỬA (phản hồi thật user: "yêu cầu chỉ khi thoát chế độ motion thì các chế độ khác mới có tác dụng" —
+    // đảo ngược quyết định CŨ: trước đây bấm TRƯỢT (không trúng quả cầu IK) vẫn rơi xuống chọn được nhân
+    // vật/vật thể KHÁC — giờ chặn hẳn việc CHỌN vật khác, phải thoát Motions trước mới chọn được.
+    // SỬA LẦN 2 (phản hồi thật user ngay sau đó: "ở chế độ motions nhấn chuột phải và trái chức năng xoay
+    // và di chuyển 3D vẫn được" — bản trên lỡ return CẢ xoay/kéo lưới 3D luôn, quá tay) — KHÔNG return ở
+    // đây nữa, để rơi xuống bình thường (chuột phải pan ở nhánh ngay dưới, chuột trái orbit ở cuối hàm vẫn
+    // chạy y hệt lúc chưa vào Motions) — cờ poseEditCharacterUrlRef được ĐỌC LẠI ở đúng điểm "chọn vật thể"
+    // cuối hàm (xem directHitObject) để chặn RIÊNG việc gán lựa chọn, không chặn nhầm điều hướng camera.
     if (poseEditCharacterUrlRef.current) {
       const ikHit = pickIKHandleAt(e.clientX, e.clientY);
       if (ikHit) {
@@ -7230,7 +9108,12 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       return;
     }
     if (tc?.axis) return;
-    const hit = directHitObject;
+    // SỬA (xem ghi chú đầy đủ ở đầu handlePointerDown, "yêu cầu chỉ khi thoát Motions mới có tác dụng") —
+    // đang ở chế độ chỉnh dáng IK (poseEditCharacterUrlRef) thì coi như LUÔN bấm TRƯỢT mọi nhân vật/vật thể
+    // khác (ép hit về null) — không chọn/gắn gizmo gì thêm, nhưng VẪN rơi xuống đúng nhánh orbit-drag ở
+    // cuối hàm như bấm trượt nền bình thường (xem ghi chú "chức năng xoay lưới 3D bị mất" ngay trên), nên
+    // xoay/kéo lưới 3D bằng chuột trái vẫn hoạt động bình thường suốt lúc đang chỉnh dáng.
+    const hit = poseEditCharacterUrlRef.current ? null : directHitObject;
     // SỬA (phản hồi thật user: "chưa có nút gộp nhiều nhân vật lại để lưu dáng cả nhóm") — khi đang bật
     // "Chọn nhiều" (multiSelectModeRef), bấm TRÚNG 1 nhân vật KHÔNG chọn/gắn gizmo như bình thường nữa —
     // chỉ toggle có/không trong danh sách nhóm (multiSelectedUrlsRef, giữ ĐÚNG THỨ TỰ bấm) rồi return sớm,
@@ -7567,6 +9450,32 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     // SỬA (phản hồi thật user, thêm pan chuột phải) — "Reset góc nhìn" phải trả cả điểm ngắm đã bị pan về
     // đúng vị trí mặc định, không chỉ riêng góc/khoảng cách, nếu không nhân vật có thể biến mất khỏi khung
     // sau khi pan rồi bấm reset.
+    inspectTargetRef.current.set(INSPECT_TARGET_DEFAULT.x, INSPECT_TARGET_DEFAULT.y, INSPECT_TARGET_DEFAULT.z);
+  }
+  // THÊM (tính năng "tạo dáng từ ảnh" — phản hồi thật user: "áp dáng xong tay trông thẳng dù số liệu
+  // đúng") — gốc vấn đề là azimuth camera CỐ ĐỊNH trong không gian THẾ GIỚI, trong khi spine.twist của
+  // AI trả về xoay cả thân người quanh trục đứng theo từng ảnh khác nhau — cùng 1 azimuth camera có thể
+  // vô tình NHÌN THẲNG VÀO hướng cánh tay gập (tay chiếu lên màn hình thành 1 điểm/đoạn ngắn, trông như
+  // thẳng dù thực ra đang gập rất sâu — hiệu ứng y hệt nhìn 1 cây bút chĩa thẳng vào mắt). Verify bằng
+  // test trực tiếp: cùng bộ góc tay giống hệt nhau, chỉ đổi dấu spine.twist (+30 vs -30) hoặc tự xoay
+  // camera sang góc khác là thấy NGAY tay có gập hay không — xác nhận đây là lỗi hiển thị do góc nhìn,
+  // không phải lỗi quy đổi góc→xương. Sửa: xoay NGƯỢC azimuth camera theo đúng độ xoay spine.twist, giữ
+  // góc nhìn TƯƠNG ĐỐI so với thân người luôn cố định bất kể AI trả spine.twist bao nhiêu — không triệt
+  // tiêu hoàn toàn mọi trường hợp (vẫn còn trục khác có thể gây hiệu ứng tương tự), nhưng xử lý đúng
+  // nguyên nhân đã verify thực tế gặp phải.
+  // SỬA (lỗi thật user phát hiện: áp dáng SAM 3D Body có bodyYaw lớn (vd -146°) — tay đã hạ đúng góc (đo
+  // trực tiếp bằng toạ độ xương xác nhận), nhưng NHÌN GIỐNG HỆT "giơ ngang" vì hàm này trước giờ CHỈ bù
+  // theo spine.twist (góc nhỏ, vai xoay so với hông) — hoàn toàn bỏ qua bodyYaw (góc xoay CẢ NGƯỜI so với
+  // camera, có thể rất lớn, set qua handleCharacterRotate) — camera gần như đứng yên trong khi NHÂN VẬT
+  // đã xoay hẳn hướng khác, gây đúng kiểu ảo giác "tay chĩa thẳng vào mắt camera" đã ghi chú ở trên, chỉ
+  // là do bodyYaw thay vì spine.twist. Cộng dồn CẢ 2 góc (bodyYawDeg mặc định 0 — giữ nguyên hành vi cũ ở
+  // mọi nơi gọi CHƯA kịp truyền tham số mới) — ĐÃ KIỂM CHỨNG TRỰC QUAN (test trực tiếp bodyYaw=-146.59,
+  // camera xoay theo đúng, nhìn rõ tay hạ thấp thay vì trông như giơ ngang).
+  function focusViewCounteringTwist(spineTwistDeg: number, bodyYawDeg = 0) {
+    inspectAzimuthRef.current = INSPECT_DEFAULTS.azimuth - ((spineTwistDeg + bodyYawDeg) * Math.PI) / 180;
+    inspectPitchRef.current = INSPECT_DEFAULTS.pitch;
+    inspectDistanceRef.current = INSPECT_DEFAULTS.distance;
+    inspectRollRef.current = 0;
     inspectTargetRef.current.set(INSPECT_TARGET_DEFAULT.x, INSPECT_TARGET_DEFAULT.y, INSPECT_TARGET_DEFAULT.z);
   }
   // SỬA (phản hồi thật user: bấm trúng nhân vật LUÔN gắn gizmo rồi, xem handlePointerDown) — nút bỏ chọn
@@ -8208,6 +10117,50 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
                           const nextJointPose = { ...prevPose[joint], [axis]: valueRad };
                           floatingBodyJointRef.current.set(url, { ...prevPose, [joint]: nextJointPose });
                           setBodyJointPose(url, joint, nextJointPose);
+                          forceRerender((n) => n + 1);
+                        }}
+                        className="w-full flex-1 accent-fuchsia-500"
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+          {/* THÊM (phản hồi thật user: "cho vào ô chỉnh dáng toàn thân" — xem ghi chú đầy đủ ở
+              floatingFootAdjustRef phía trên) — Khớp cổ CHÂN (ankle), KHÁC "Khớp cổ" ở trên (đó là khớp
+              cổ/neck — tên trùng gây nhầm, user từng hỏi "chỉnh cổ chân đâu" khi nhìn nhầm 2 cái). Cấu
+              trúc giống "Nắm tay" (lặp theo BÊN trái/phải) nhưng mỗi bên có 2 thanh trượt (gập/lật) thay vì
+              1 — không dùng lại cấu trúc lặp theo JOINT như hip/neck (chỉ có đúng 1 "khớp" chân, phân biệt
+              bằng BÊN, không phải bằng joint khác nhau). */}
+          {(["left", "right"] as const).map((side) => {
+            const url = poseEditCharacterUrlRef.current as string;
+            const current = floatingFootAdjustRef.current.get(url)?.[side] ?? { bend: 0, twist: 0 };
+            return (
+              <div key={side} className="mb-2">
+                <p className="mb-1 text-[11px] font-medium text-zinc-400">{side === "left" ? "Cổ chân trái" : "Cổ chân phải"}</p>
+                <div className="space-y-1">
+                  {([
+                    { axis: "bend" as const, label: "Gập cổ chân", min: -50, max: 30 },
+                    { axis: "twist" as const, label: "Lật cổ chân", min: -30, max: 30 },
+                  ]).map(({ axis, label: axisLabel, min, max }) => (
+                    <label key={axis} className="flex items-center gap-1.5 text-[11px] text-zinc-300">
+                      <span className="w-20 shrink-0">{axisLabel}</span>
+                      <input
+                        type="range"
+                        min={min}
+                        max={max}
+                        step={1}
+                        value={Math.round((current[axis] * 180) / Math.PI)}
+                        onChange={(e) => {
+                          const valueRad = (Number(e.target.value) * Math.PI) / 180;
+                          const prevSide = floatingFootAdjustRef.current.get(url) ?? {
+                            left: { bend: 0, twist: 0 },
+                            right: { bend: 0, twist: 0 },
+                          };
+                          const nextSidePose = { ...prevSide[side], [axis]: valueRad };
+                          floatingFootAdjustRef.current.set(url, { ...prevSide, [side]: nextSidePose });
+                          setFootAnglePose(url, side, nextSidePose.bend, nextSidePose.twist);
                           forceRerender((n) => n + 1);
                         }}
                         className="w-full flex-1 accent-fuchsia-500"

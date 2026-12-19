@@ -159,11 +159,22 @@ type LightObjects = {
   beamCone: THREE.Mesh;
 };
 
-function createLightObjects(ls: LightSettings): LightObjects {
+function createLightObjects(ls: LightSettings, compact?: boolean): LightObjects {
   const pos = sphericalToPosition(ls.azimuth, ls.elevation, SPHERE_RADIUS);
   const dot = new THREE.Mesh(new THREE.SphereGeometry(0.1, 16, 12), new THREE.MeshBasicMaterial({ color: ls.color }));
   dot.position.copy(pos);
-  const halo = new THREE.Mesh(new THREE.SphereGeometry(0.17, 16, 12), new THREE.MeshBasicMaterial({ color: 0xa3e635, transparent: true, opacity: 0.35 }));
+  // SỬA (phản hồi thật user: "di chuột chỉnh ánh sáng khó" — sau khi nhúng quả cầu vào cột sidebar hẹp
+  // (xem layout="sidebar" ở LightSphereModal), canvas nhỏ hẳn lại khiến chấm đèn (bán kính world-space CỐ
+  // ĐỊNH) chiếm ít pixel màn hình hơn hẳn, khó bấm trúng/kéo chính xác — tăng bán kính vùng bắt trúng
+  // (halo, dùng cho raycast ở handlePointerDown) 0.17 -> 0.24, dễ bấm trúng hơn ở MỌI kích thước canvas,
+  // không riêng sidebar.
+  // SỬA LẦN 2 (user vẫn báo "vẫn hơi khó" sau khi đã giảm độ nhạy kéo + tăng halo lần đầu) — đo lại bằng
+  // công thức góc nhìn: halo 0.24 ở canvas sidebar (~288px, FOV 30°, distance 13) chỉ chiếm ~20px đường
+  // kính trên màn hình, CHƯA BẰNG NỬA so với ~39px ở modal gốc (canvas ~520px, FOV 25°, distance 14.5) —
+  // đây mới là nguyên nhân CHÍNH (không phải chỉ độ nhạy kéo). Tăng riêng cho compact lên 0.4 (gấp ~1.7
+  // lần), đưa vùng bắt trúng ở sidebar lên ngang bằng modal gốc — modal gốc GIỮ NGUYÊN 0.24.
+  const haloRadius = compact ? 0.4 : 0.24;
+  const halo = new THREE.Mesh(new THREE.SphereGeometry(haloRadius, 16, 12), new THREE.MeshBasicMaterial({ color: 0xa3e635, transparent: true, opacity: 0.35 }));
   halo.position.copy(pos);
   const subjectTarget = new THREE.Object3D();
   subjectTarget.position.set(0, 0, 0);
@@ -208,11 +219,17 @@ function LightSphereCanvas({
   activeIndex,
   onChangeLight,
   onActiveChange,
+  compact,
 }: {
   lights: LightSettings[];
   activeIndex: number;
   onChangeLight: (index: number, next: LightSettings) => void;
   onActiveChange: (index: number) => void;
+  // SỬA (phản hồi thật user: "di chuột chỉnh ánh sáng khó" ở layout="sidebar" — canvas nhỏ hơn hẳn modal
+  // gốc (~550px -> ~288px, bị giới hạn bởi bề rộng cột phải w-80), cùng 1 khoảng cách camera cố định
+  // khiến chủ thể/quả cầu/chấm đèn chiếm ÍT PIXEL hơn hẳn, khó nhắm chuột chính xác) — true thì camera
+  // zoom gần hơn (xem orbitRef bên dưới), bù lại canvas nhỏ bằng cách phóng to chủ thể trong khung hình.
+  compact?: boolean;
 }) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -242,7 +259,26 @@ function LightSphereCanvas({
     startEl: number;
     startOrbitAz: number;
     startSubjectRotY: number;
-  }>({ mode: null, lightIndex: -1, startX: 0, startY: 0, startAz: 0, startEl: 0, startOrbitAz: 0, startSubjectRotY: 0 });
+    // SỬA (phản hồi thật user, 3 lần liên tiếp cho layout="sidebar": "khó" -> "vẫn hơi khó" -> "đèn
+    // không theo kịp lên khó di chuyển" — 2 lần sửa trước chỉ ĐOÁN 1 hằng số rad/pixel cố định (giảm dần
+    // 0.012->0.006->0.0045), lần đầu quá NHẠY (vượt tay), lần sau lại quá CHẬM (đèn "không theo kịp"
+    // chuột — đúng triệu chứng của sensitivity quá THẤP). Thay vì tiếp tục đoán, tính ĐÚNG công thức vật
+    // lý: 1 pixel chuột di chuyển = ĐÚNG 1 pixel chấm đèn di chuyển trên màn hình (kéo kiểu "dính tay",
+    // tự nhiên nhất) — phụ thuộc kích thước canvas THẬT + FOV + khoảng cách camera-đến-đèn LÚC BẮT ĐẦU
+    // kéo (xem tính toán ở handlePointerDown), tự thích nghi với MỌI kích thước canvas (modal/sidebar),
+    // không cần hằng số đoán riêng cho compact nữa.
+    lightDragSensitivity: number;
+  }>({
+    mode: null,
+    lightIndex: -1,
+    startX: 0,
+    startY: 0,
+    startAz: 0,
+    startEl: 0,
+    startOrbitAz: 0,
+    startSubjectRotY: 0,
+    lightDragSensitivity: 0.012,
+  });
   // Toạ độ cầu của CAMERA (khác hẳn toạ độ cầu của đèn) — distance giảm (8.13 -> 6.0) để ZOOM GẦN hơn.
   // elevation đổi 0.198 -> 0 (camera NGANG TẦM, cùng độ cao với tâm quả cầu): đã verify bằng toán học
   // (chiếu 2 cực Bắc/Nam của vòng đứng lên màn hình) rằng trục cực LUÔN thẳng đứng tuyệt đối trên màn
@@ -250,7 +286,13 @@ function LightSphereCanvas({
   // CÓ VẺ xéo/nghiêng (ảo giác thị giác khi nhìn 1 vòng tròn từ góc trên/dưới chéo xuống). elevation=0
   // loại bỏ hẳn ảo giác này — ellipse hiện đối xứng dọc hoàn toàn, vẫn giữ azimuth lệch để tránh vòng
   // đứng nhìn dẹt thành 1 đường thẳng (edge-on) khi camera đúng x=0.
-  const orbitRef = useRef({ azimuth: 0.4127, elevation: 0, distance: 14.5 });
+  // SỬA (phản hồi thật user, gửi ảnh mũi tên đỏ chỉ vào chấm đèn bị CẮT CỤT ở mép khung khi kéo ra gần
+  // biên — zoom gần 11 (lần sửa trước) kết hợp với halo vừa phóng to 0.17->0.24 (xem createLightObjects)
+  // khiến mép NGOÀI halo (bán kính quả cầu 2.2 + halo 0.24 = 2.44) vượt quá nửa góc nhìn (FOV 25°/2=
+  // 12.5°) ở khoảng cách 11 (atan(2.44/11)=12.5°, đúng mức CHẠM biên, không còn margin) — tăng lại lên
+  // 13 (atan(2.44/13)=10.6°, margin ~15%) vẫn gần hơn bản gốc 14.5 (cải thiện cho sidebar) nhưng không
+  // còn cắt mất chấm đèn ở biên nữa.
+  const orbitRef = useRef({ azimuth: 0.4127, elevation: 0, distance: compact ? 13 : 14.5 });
 
   function updateCameraFromOrbit() {
     const camera = cameraRef.current;
@@ -261,7 +303,12 @@ function LightSphereCanvas({
     camera.position.set(r * Math.sin(azimuth), y, r * Math.cos(azimuth));
     // Nhắm camera vào điểm HƠI THẤP HƠN tâm thật (0,-0.9,0 thay vì 0,0,0) — đẩy cả vòng tròn + người lên
     // cao hơn trong khung hình theo phản hồi, tránh vòng tròn sát mép dưới.
-    camera.lookAt(0, -0.9, 0);
+    // SỬA (phản hồi thật user: "vòng tròn chỉnh ánh sáng bị che khuất 1 ít bên trên" ở layout="sidebar" —
+    // offset -0.9 này là WORLD-SPACE, tuned riêng cho distance gốc 14.5; ở distance gần hơn (compact=13,
+    // xem orbitRef) CÙNG 1 offset 0.9 tạo ra góc lệch LỚN HƠN (góc = atan(offset/distance), distance nhỏ
+    // hơn -> góc lớn hơn), đẩy khung hình xuống quá tay, cắt mất mép TRÊN vòng tròn/vòng đứng. Scale offset
+    // theo ĐÚNG tỉ lệ distance/14.5 để giữ NGUYÊN góc lệch (và khung hình) bất kể zoom gần/xa thế nào.
+    camera.lookAt(0, -0.9 * (distance / 14.5), 0);
     // Vòng đứng billboard phải xoay mặt theo camera MỖI LẦN camera đổi vị trí (orbit), nếu không nó vẫn
     // giữ hướng facing cũ và lại bị méo như vòng phẳng cố định trước đây.
     if (verticalRingRef.current) verticalRingRef.current.quaternion.copy(camera.quaternion);
@@ -348,7 +395,7 @@ function LightSphereCanvas({
     // Tạo object Three.js cho TỪNG đèn trong danh sách lights (thường chỉ có 1 lúc khởi tạo, nhưng
     // modal có thể mở lại với nhiều đèn đã lưu từ trước).
     lightObjectsRef.current = lightsRef.current.map((ls) => {
-      const lo = createLightObjects(ls);
+      const lo = createLightObjects(ls, compact);
       addLightObjectsToScene(scene, lo);
       return lo;
     });
@@ -361,7 +408,11 @@ function LightSphereCanvas({
     // trong khi vẫn giữ đúng cỡ người trên màn hình nhờ tăng distance bù lại (xem orbitRef bên dưới).
     // QUAN TRỌNG: camera không được đặt đúng x=0 — trùng mặt phẳng vòng đứng cố định (YZ plane) — nên
     // nhìn vòng đứng bị dẹt thành 1 đường thẳng (edge-on); giữ azimuth lệch để nhìn chéo thấy rõ cả 2 vòng.
-    const camera = new THREE.PerspectiveCamera(25, 1, 0.1, 100);
+    // SỬA (phản hồi thật user: "vẫn bị che 1 ít" ở layout="sidebar" — xác nhận vẫn còn tại vị trí "Đứng
+    // đầu"/gần cực trên, nơi margin mỏng nhất, dù đã scale lại lookAt offset theo distance. Tăng FOV riêng
+    // cho compact (25 -> 30) để CÓ THÊM NGÂN SÁCH GÓC NHÌN đều ở mọi phía (không chỉ bù phần đã zoom gần
+    // hơn), đủ margin an toàn ở cả 2 cực trên/dưới lẫn 2 biên trái/phải — không đụng gì tới modal gốc.
+    const camera = new THREE.PerspectiveCamera(compact ? 30 : 25, 1, 0.1, 100);
     cameraRef.current = camera;
     updateCameraFromOrbit(); // đặt đúng vị trí ban đầu từ orbitRef (tương đương 3.2, 1.6, 7.3 cũ)
     sceneRef.current = scene;
@@ -396,7 +447,7 @@ function LightSphereCanvas({
 
     while (lightObjectsRef.current.length < lights.length) {
       const ls = lights[lightObjectsRef.current.length];
-      const lo = createLightObjects(ls);
+      const lo = createLightObjects(ls, compact);
       addLightObjectsToScene(scene, lo);
       lightObjectsRef.current.push(lo);
     }
@@ -449,6 +500,23 @@ function LightSphereCanvas({
     }
     const draggedLight = hitsLight && hitLightIndex >= 0 ? lightsRef.current[hitLightIndex] : null;
 
+    // SỬA (cùng lý do thêm field lightDragSensitivity ở trên) — tính ĐÚNG độ nhạy kéo cho LẦN KÉO NÀY:
+    // world-units-per-pixel tại ĐÚNG khoảng cách camera->đèn hiện tại (cameraRef.current.position tới vị
+    // trí thật của đèn trên quả cầu), rồi chia cho SPHERE_RADIUS để ra rad/pixel — công thức phối cảnh
+    // tiêu chuẩn: nửa bề rộng khung nhìn (world) tại khoảng cách d = tan(halfFOV)*d, ứng với nửa bề rộng
+    // canvas (pixel) — world-per-pixel = tan(halfFOV)*d / halfCanvasPx. Giữ NGUYÊN trong suốt 1 lần kéo
+    // (tính 1 lần lúc bắt đầu, không tính lại mỗi khung hình — d đổi rất ít khi đèn di chuyển quanh 1
+    // quả cầu bán kính nhỏ so với khoảng cách camera, không đáng phải tính lại).
+    let lightDragSensitivity = dragRef.current.lightDragSensitivity;
+    if (hitsLight && draggedLight) {
+      const canvasPx = mount.clientWidth || mount.clientHeight || 1;
+      const lightWorldPos = sphericalToPosition(draggedLight.azimuth, draggedLight.elevation, SPHERE_RADIUS);
+      const dist = cameraRef.current.position.distanceTo(lightWorldPos);
+      const halfFovRad = THREE.MathUtils.degToRad(cameraRef.current.fov / 2);
+      const worldPerPixel = (Math.tan(halfFovRad) * dist) / (canvasPx / 2);
+      lightDragSensitivity = worldPerPixel / SPHERE_RADIUS;
+    }
+
     dragRef.current = {
       mode: hitsLight ? "light" : hitsSubject ? "subject" : "orbit",
       lightIndex: hitLightIndex,
@@ -458,6 +526,7 @@ function LightSphereCanvas({
       startEl: draggedLight?.elevation ?? 0,
       startOrbitAz: orbitRef.current.azimuth,
       startSubjectRotY: subjectRef.current?.rotation.y ?? 0,
+      lightDragSensitivity,
     };
   }
   function handlePointerMove(e: React.PointerEvent) {
@@ -488,9 +557,15 @@ function LightSphereCanvas({
     const { lightIndex } = dragRef.current;
     if (lightIndex < 0) return;
     const dy = e.clientY - dragRef.current.startY;
-    const nextAz = dragRef.current.startAz + dx * 0.012;
+    // SỬA (phản hồi thật user, LẦN 3: "đèn không theo kịp lên khó di chuyển" sau 2 lần đoán hằng số
+    // rad/pixel trước đó — lần 1 quá nhạy, lần 2 quá chậm) — dùng ĐÚNG độ nhạy đã TÍNH SẴN lúc bắt đầu
+    // kéo (xem handlePointerDown), tự thích nghi theo kích thước canvas/FOV/khoảng cách THẬT, cho cảm
+    // giác "dính tay" (1 pixel chuột ≈ 1 pixel đèn di chuyển trên màn hình) ở MỌI kích thước panel —
+    // không còn hằng số đoán riêng cho compact nữa.
+    const lightDragSensitivity = dragRef.current.lightDragSensitivity;
+    const nextAz = dragRef.current.startAz + dx * lightDragSensitivity;
     const elevLimit = Math.PI / 2 - 0.05;
-    const nextEl = Math.max(-elevLimit, Math.min(elevLimit, dragRef.current.startEl - dy * 0.012));
+    const nextEl = Math.max(-elevLimit, Math.min(elevLimit, dragRef.current.startEl - dy * lightDragSensitivity));
     const current = lightsRef.current[lightIndex];
     if (!current) return;
     const next: LightSettings = { ...current, azimuth: nextAz, elevation: nextEl };
@@ -524,15 +599,43 @@ export function LightSphereModal({
   initial,
   onClose,
   onApply,
+  onPreview,
+  layout = "modal",
 }: {
   initial: LightSettings[] | null;
   onClose: () => void;
   onApply: (settings: LightSettings[]) => void;
+  // SỬA (phản hồi thật user: "khi chỉnh đèn hiệu ứng bóng phải thể hiện ngay trên 3D để người chỉnh còn
+  // biết được, sau đó nhấn nút áp dụng" — trước đây khung 3D CHÍNH chỉ nhận đèn mới sau khi bấm "Áp
+  // dụng" (xem lightSettings ở ThreeDBuilderClient.tsx, chỉ setLightSettings lúc onApply) — kéo/chỉnh
+  // trong lúc mở panel này KHÔNG thấy bóng đổi ngay, phải đoán rồi bấm Áp dụng mới biết đúng/sai. Callback
+  // MỚI này gọi lại MỖI LẦN `lights` đổi (kéo đèn, đổi màu/độ sáng/lan toả, thêm/xoá đèn...) — KHÁC
+  // onApply (chỉ gọi 1 lần lúc bấm nút, dùng để LƯU CHÍNH THỨC) — cha dùng để bơm live-preview vào khung
+  // 3D chính NGAY LÚC ĐANG CHỈNH, trước khi khách quyết định Áp dụng hay Đóng (huỷ). Tuỳ chọn — nơi gọi
+  // "Video từ ý tưởng" không cần (không có khung 3D chính nào để preview), bỏ qua an toàn.
+  onPreview?: (settings: LightSettings[]) => void;
+  // SỬA (phản hồi thật user, trang "3D Builder": "khi nhấn vào nút ánh sáng thì phần thông số ánh sáng
+  // sẽ hiển thị bên phải màn hình... nhấn áp dụng thì ẩn đi" — component này TRƯỚC ĐÂY luôn tự vẽ thành
+  // 1 modal nổi che giữa màn hình (backdrop + centering + max-w-5xl 3 cột rộng), dùng CHUNG cho cả "Video
+  // từ ý tưởng" lẫn "3D Builder" — nơi gọi kia (VideoTuYTuongClient.tsx) KHÔNG đổi gì, vẫn mặc định
+  // layout="modal". "3D Builder" truyền layout="sidebar" để nhúng THẲNG vào panel phải sẵn có (component
+  // cha tự quyết định ĐẶT panel này Ở ĐÂU trong cây DOM — xem ThreeDBuilderClient.tsx, không còn
+  // fixed/overlay/backdrop nữa ở chế độ này), bố cục dọc 1 cột hẹp thay vì 3 cột ngang.
+  layout?: "modal" | "sidebar";
 }) {
   const [lights, setLights] = useState<LightSettings[]>(initial && initial.length > 0 ? initial : [DEFAULT_LIGHT_SETTINGS]);
   const [activeIndex, setActiveIndex] = useState(0);
   const activeLight = lights[activeIndex] ?? lights[0];
   const nearest = nearestLightQuickPosition(activeLight.azimuth, activeLight.elevation);
+
+  // SỬA (cùng lý do thêm onPreview ở trên) — báo lên cha MỖI LẦN `lights` đổi, để cha bơm live vào khung
+  // 3D chính. onPreview chính là 1 PROP (có thể đổi giữa các lần render nếu cha không bọc useCallback),
+  // không đưa vào mảng deps để tránh effect chạy lại không cần thiết chỉ vì cha re-render — chỉ cần chạy
+  // lại đúng lúc `lights` thật sự đổi giá trị.
+  useEffect(() => {
+    onPreview?.(lights);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lights]);
 
   function updateActiveLight(patch: Partial<LightSettings>) {
     setLights((prev) => prev.map((l, i) => (i === activeIndex ? { ...l, ...patch } : l)));
@@ -552,163 +655,208 @@ export function LightSphereModal({
     });
   }
 
+  // SỬA (cùng lý do thêm prop layout ở trên) — tách phần THÂN (header/tabs đèn/cột điều khiển/quả cầu/
+  // chọn nhanh/footer) ra khỏi KHUNG BAO NGOÀI, để 2 chế độ layout dùng CHUNG đúng 1 bộ nội dung, chỉ
+  // khác khung bao (modal nổi che màn hình vs. khối tĩnh nhúng trong cột có sẵn) — tránh chép 2 bản JSX
+  // dễ lệch nhau khi sửa sau này.
+  const isSidebar = layout === "sidebar";
+
+  const header = (
+    <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
+      <h3 className="text-sm font-semibold">Thiết lập ánh sáng mới</h3>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            setLights([DEFAULT_LIGHT_SETTINGS]);
+            setActiveIndex(0);
+          }}
+          className="rounded-full bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:bg-zinc-800"
+        >
+          Đặt lại tất cả
+        </button>
+        <button
+          onClick={onClose}
+          title="Đóng, không áp dụng"
+          className="rounded-full p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+  );
+
+  const lightTabsRow = (
+    <div className="flex flex-wrap items-center gap-2 border-b border-zinc-800 px-4 py-2.5">
+      {lights.map((_, i) => (
+        <button
+          key={i}
+          type="button"
+          onClick={() => setActiveIndex(i)}
+          className={`group flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
+            i === activeIndex ? "bg-zinc-100 text-zinc-900" : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+          }`}
+        >
+          Đèn {i + 1}
+          {lights.length > 1 && (
+            <span
+              role="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.stopPropagation();
+                removeLight(i);
+              }}
+              className={`rounded-full px-1 text-[10px] ${i === activeIndex ? "text-zinc-500 hover:text-zinc-900" : "text-zinc-600 hover:text-zinc-200"}`}
+              title="Xoá đèn này"
+            >
+              ✕
+            </span>
+          )}
+        </button>
+      ))}
+      <button
+        type="button"
+        onClick={addLight}
+        disabled={lights.length >= MAX_LIGHTS}
+        title={lights.length >= MAX_LIGHTS ? `Tối đa ${MAX_LIGHTS} đèn` : undefined}
+        className="flex items-center gap-1 px-2 text-xs text-zinc-400 hover:text-zinc-100 disabled:cursor-not-allowed disabled:text-zinc-700 disabled:hover:text-zinc-700"
+      >
+        + Thêm ánh sáng
+      </button>
+    </div>
+  );
+
+  const controlsColumn = (
+    <div className="space-y-3">
+      <p className="text-xs font-medium text-zinc-500">Đèn {activeIndex + 1}</p>
+      <label className="flex items-center justify-between rounded-lg bg-zinc-900 px-3 py-2 text-xs">
+        <span className="text-zinc-500">Màu sắc</span>
+        <span className="flex items-center gap-2">
+          <input
+            type="color"
+            value={activeLight.color}
+            onChange={(e) => updateActiveLight({ color: e.target.value })}
+            className="h-5 w-5 cursor-pointer rounded-full border-0 bg-transparent p-0"
+          />
+          <span className="font-mono text-zinc-300">{activeLight.color.toUpperCase()}</span>
+        </span>
+      </label>
+      <label className="block rounded-lg bg-zinc-900 px-3 py-2 text-xs">
+        <span className="mb-1 flex items-center justify-between text-zinc-500">
+          Độ sáng <span className="text-zinc-300">{activeLight.brightness}%</span>
+        </span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          value={activeLight.brightness}
+          onChange={(e) => updateActiveLight({ brightness: Number(e.target.value) })}
+          className="w-full accent-lime-400"
+        />
+      </label>
+      <label className="block rounded-lg bg-zinc-900 px-3 py-2 text-xs">
+        <span className="mb-1 flex items-center justify-between text-zinc-500">
+          Lan toả <span className="text-zinc-300">{activeLight.spread}%</span>
+        </span>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          value={activeLight.spread}
+          onChange={(e) => updateActiveLight({ spread: Number(e.target.value) })}
+          className="w-full accent-lime-400"
+        />
+      </label>
+    </div>
+  );
+
+  const sphereBlock = (
+    <div
+      className={`aspect-square w-full min-w-0 max-w-full rounded-xl ${isSidebar ? "min-h-[220px]" : "min-h-[380px]"}`}
+      style={{ background: "radial-gradient(circle at 50% 50%, #3f3f46 0%, #27272a 55%, #18181b 100%)" }}
+    >
+      <LightSphereCanvas
+        lights={lights}
+        activeIndex={activeIndex}
+        onChangeLight={(index, next) => setLights((prev) => prev.map((l, i) => (i === index ? next : l)))}
+        onActiveChange={setActiveIndex}
+        compact={isSidebar}
+      />
+    </div>
+  );
+
+  const quickPositionsBlock = (
+    <div>
+      <p className="mb-2 text-xs font-medium text-zinc-500">Chọn nhanh</p>
+      <div className="grid grid-cols-2 gap-2">
+        {LIGHT_QUICK_POSITIONS.map((p) => (
+          <button
+            key={p.key}
+            type="button"
+            onClick={() => updateActiveLight({ azimuth: p.azimuth, elevation: p.elevation })}
+            className={`rounded-full px-3 py-2 text-xs font-medium ${
+              nearest.key === p.key ? "border-2 border-white bg-zinc-900 text-white" : "border-2 border-transparent bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
+          >
+            {p.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
+  const footer = (
+    <div className="flex items-center justify-center gap-2 border-t border-zinc-800 px-4 py-3">
+      <button
+        type="button"
+        onClick={() => {
+          onApply(lights);
+          onClose();
+        }}
+        className="rounded-full bg-lime-400 px-6 py-2 text-sm font-semibold text-zinc-900 hover:bg-lime-300"
+      >
+        Áp dụng
+      </button>
+      <button
+        type="button"
+        disabled
+        title="Sắp ra mắt"
+        className="rounded-full bg-zinc-900 px-6 py-2 text-sm font-medium text-zinc-600"
+      >
+        Lưu dưới dạng cài đặt sẵn
+      </button>
+    </div>
+  );
+
+  if (isSidebar) {
+    return (
+      <div className="flex max-h-[75vh] w-full flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 text-zinc-100">
+        {header}
+        {lightTabsRow}
+        <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
+          {sphereBlock}
+          {controlsColumn}
+          {quickPositionsBlock}
+        </div>
+        {footer}
+      </div>
+    );
+  }
+
   return (
     <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4" onClick={onClose}>
       <div
         className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-zinc-700 bg-zinc-800 text-zinc-100 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
-          <h3 className="text-base font-semibold">Thiết lập ánh sáng mới</h3>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                setLights([DEFAULT_LIGHT_SETTINGS]);
-                setActiveIndex(0);
-              }}
-              className="rounded-full bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
-            >
-              Đặt lại tất cả
-            </button>
-            <button onClick={onClose} className="rounded-full p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100">
-              ✕
-            </button>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 border-b border-zinc-800 px-5 py-3">
-          {lights.map((_, i) => (
-            <button
-              key={i}
-              type="button"
-              onClick={() => setActiveIndex(i)}
-              className={`group flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
-                i === activeIndex ? "bg-zinc-100 text-zinc-900" : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              Đèn {i + 1}
-              {lights.length > 1 && (
-                <span
-                  role="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeLight(i);
-                  }}
-                  className={`rounded-full px-1 text-[10px] ${i === activeIndex ? "text-zinc-500 hover:text-zinc-900" : "text-zinc-600 hover:text-zinc-200"}`}
-                  title="Xoá đèn này"
-                >
-                  ✕
-                </span>
-              )}
-            </button>
-          ))}
-          <button
-            type="button"
-            onClick={addLight}
-            disabled={lights.length >= MAX_LIGHTS}
-            title={lights.length >= MAX_LIGHTS ? `Tối đa ${MAX_LIGHTS} đèn` : undefined}
-            className="flex items-center gap-1 px-2 text-xs text-zinc-400 hover:text-zinc-100 disabled:cursor-not-allowed disabled:text-zinc-700 disabled:hover:text-zinc-700"
-          >
-            + Thêm ánh sáng
-          </button>
-        </div>
-
+        {header}
+        {lightTabsRow}
         <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 md:grid-cols-[200px_1fr_180px]">
-          <div className="space-y-3">
-            <p className="text-xs font-medium text-zinc-500">Đèn {activeIndex + 1}</p>
-            <label className="flex items-center justify-between rounded-lg bg-zinc-900 px-3 py-2 text-xs">
-              <span className="text-zinc-500">Màu sắc</span>
-              <span className="flex items-center gap-2">
-                <input
-                  type="color"
-                  value={activeLight.color}
-                  onChange={(e) => updateActiveLight({ color: e.target.value })}
-                  className="h-5 w-5 cursor-pointer rounded-full border-0 bg-transparent p-0"
-                />
-                <span className="font-mono text-zinc-300">{activeLight.color.toUpperCase()}</span>
-              </span>
-            </label>
-            <label className="block rounded-lg bg-zinc-900 px-3 py-2 text-xs">
-              <span className="mb-1 flex items-center justify-between text-zinc-500">
-                Độ sáng <span className="text-zinc-300">{activeLight.brightness}%</span>
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={activeLight.brightness}
-                onChange={(e) => updateActiveLight({ brightness: Number(e.target.value) })}
-                className="w-full accent-lime-400"
-              />
-            </label>
-            <label className="block rounded-lg bg-zinc-900 px-3 py-2 text-xs">
-              <span className="mb-1 flex items-center justify-between text-zinc-500">
-                Lan toả <span className="text-zinc-300">{activeLight.spread}%</span>
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                value={activeLight.spread}
-                onChange={(e) => updateActiveLight({ spread: Number(e.target.value) })}
-                className="w-full accent-lime-400"
-              />
-            </label>
-          </div>
-
-          <div
-            className="aspect-square min-h-[380px] w-full min-w-0 max-w-full rounded-xl"
-            style={{ background: "radial-gradient(circle at 50% 50%, #3f3f46 0%, #27272a 55%, #18181b 100%)" }}
-          >
-            <LightSphereCanvas
-              lights={lights}
-              activeIndex={activeIndex}
-              onChangeLight={(index, next) => setLights((prev) => prev.map((l, i) => (i === index ? next : l)))}
-              onActiveChange={setActiveIndex}
-            />
-          </div>
-
-          <div>
-            <p className="mb-2 text-xs font-medium text-zinc-500">Chọn nhanh</p>
-            <div className="grid grid-cols-2 gap-2">
-              {LIGHT_QUICK_POSITIONS.map((p) => (
-                <button
-                  key={p.key}
-                  type="button"
-                  onClick={() => updateActiveLight({ azimuth: p.azimuth, elevation: p.elevation })}
-                  className={`rounded-full px-3 py-2 text-xs font-medium ${
-                    nearest.key === p.key ? "border-2 border-white bg-zinc-900 text-white" : "border-2 border-transparent bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
-                  }`}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          {controlsColumn}
+          {sphereBlock}
+          {quickPositionsBlock}
         </div>
-
-        <div className="flex items-center justify-center gap-3 border-t border-zinc-800 px-5 py-4">
-          <button
-            type="button"
-            onClick={() => {
-              onApply(lights);
-              onClose();
-            }}
-            className="rounded-full bg-lime-400 px-6 py-2 text-sm font-semibold text-zinc-900 hover:bg-lime-300"
-          >
-            Áp dụng
-          </button>
-          <button
-            type="button"
-            disabled
-            title="Sắp ra mắt"
-            className="rounded-full bg-zinc-900 px-6 py-2 text-sm font-medium text-zinc-600"
-          >
-            Lưu dưới dạng cài đặt sẵn
-          </button>
-        </div>
+        {footer}
       </div>
     </div>
   );

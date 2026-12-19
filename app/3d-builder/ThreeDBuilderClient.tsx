@@ -4,13 +4,21 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/auth-context";
-import { uploadImageDirect } from "@/lib/upload-direct";
+import { uploadImageDirect, uploadFileDirect, resizeImageFile } from "@/lib/upload-direct";
+import type { EstimatedPose } from "@/lib/pose-types";
+import {
+  landmarksToEstimatedPose,
+  bodyYawFromShoulders,
+  computeLimbVisibility,
+  mediaPipeLandmarksToNamedJoints,
+} from "@/lib/pose-landmarks-to-angles";
 import {
   LocationPositionStage3D,
   type PositionedCharacter,
   type LocationPositionStage3DHandle,
   type CameraTransformInfo,
   type PathTransformInfo,
+  EXPORT_CURRENT_VIEW_ID,
 } from "@/components/LocationPositionStage3D";
 import { LightSphereModal, type LightSettings } from "@/components/story-video/LightSphereModal";
 import { MotionThumbnail } from "@/components/MotionThumbnail";
@@ -93,6 +101,37 @@ const PROP_PRESETS: CharacterPreset[] = [
   { key: "prop-bookcase", label: "Kệ sách", color: "#f97316", modelUrl: "/models/props/bookcase.glb", thumbUrl: "/models-thumbs/props/bookcase.png", scale: 0.55, rawScale: true },
   { key: "prop-closet", label: "Tủ quần áo", color: "#10b981", modelUrl: "/models/props/closet.glb", thumbUrl: "/models-thumbs/props/closet.png", scale: 0.55, rawScale: true },
   { key: "prop-door", label: "Cửa", color: "#64748b", modelUrl: "/models/props/door.glb", thumbUrl: "/models-thumbs/props/door.png", scale: 0.55, rawScale: true },
+  // SỬA (phản hồi thật user: "em tìm web nào có props xe cộ miễn phí mình cập nhật thêm" — "có") — 6 model
+  // xe từ "Car Kit" (Kenney.nl, CC0 — xem https://kenney.nl/assets/car-kit, không cần ghi nguồn nhưng vẫn
+  // credit Kenney theo đúng tinh thần đã làm với "Quaternius" ở Furniture Pack phía trên). Model đã GỘP
+  // SẴN bánh xe làm con (xem log import Blender: "wheel-front-right/body/wheel-back-left/..."), không cần
+  // lắp ráp thêm. Cùng scale 0.55 với Furniture Pack — đo bounding box thật qua Blender headless
+  // (inspect_vehicle.py) ra sedan cao 1.3 đơn vị gốc, nhân 0.55 ≈ 0.715 world unit (~80% chiều cao người
+  // 1.0 world unit = người cao 1.8m thật) — tỉ lệ hợp lý cho nóc xe sedan so với người đứng cạnh.
+  { key: "prop-vehicle-sedan", label: "Xe hơi", color: "#ea580c", modelUrl: "/models/props/vehicle-sedan.glb", thumbUrl: "/models-thumbs/props/vehicle-sedan.png", scale: 0.55, rawScale: true },
+  { key: "prop-vehicle-suv", label: "SUV", color: "#15803d", modelUrl: "/models/props/vehicle-suv.glb", thumbUrl: "/models-thumbs/props/vehicle-suv.png", scale: 0.55, rawScale: true },
+  { key: "prop-vehicle-truck", label: "Xe bán tải", color: "#16a34a", modelUrl: "/models/props/vehicle-truck.glb", thumbUrl: "/models-thumbs/props/vehicle-truck.png", scale: 0.55, rawScale: true },
+  { key: "prop-vehicle-van", label: "Xe van", color: "#3b82f6", modelUrl: "/models/props/vehicle-van.glb", thumbUrl: "/models-thumbs/props/vehicle-van.png", scale: 0.55, rawScale: true },
+  { key: "prop-vehicle-police", label: "Xe cảnh sát", color: "#475569", modelUrl: "/models/props/vehicle-police.glb", thumbUrl: "/models-thumbs/props/vehicle-police.png", scale: 0.55, rawScale: true },
+  { key: "prop-vehicle-ambulance", label: "Xe cứu thương", color: "#dc2626", modelUrl: "/models/props/vehicle-ambulance.glb", thumbUrl: "/models-thumbs/props/vehicle-ambulance.png", scale: 0.55, rawScale: true },
+  // SỬA (phản hồi thật user: "xe moto" — "Car Kit" không có xe máy, lấy từ "Starter Kit Racing" (cũng
+  // Kenney.nl, CC0 — github.com/KenneyNL/Starter-Kit-Racing, xem README "3D Models & sounds (CC0
+  // licensed)") — cùng quy trình nhúng texture + render thumbnail như 6 xe trên, cùng scale 0.55 (bounding
+  // box đo được tương đương các xe kia, ~1.27 đơn vị cao).
+  { key: "prop-vehicle-motorcycle", label: "Xe moto", color: "#059669", modelUrl: "/models/props/vehicle-motorcycle.glb", thumbUrl: "/models-thumbs/props/vehicle-motorcycle.png", scale: 0.55, rawScale: true },
+  // THÊM (phản hồi thật user: "có cách nào gắn cho nhân vật đeo túi được không" — xác nhận cần vật thể 3D
+  // thật gắn vào xương, không phải AI chỉnh ảnh tĩnh) — model "Purse" by jeremy (poly.pizza, Creative
+  // Commons Attribution — ghi nguồn đây dù không bắt buộc, theo đúng tinh thần đã làm với Quaternius/
+  // Kenney ở trên). Đơn vị gốc KHÔNG theo mét thật rõ ràng (khác hẳn Furniture Pack đã đo sẵn) — ĐO THẬT
+  // (debugGetPropWorldInfo) phát hiện scale 0.55 (copy nhầm từ Furniture Pack) cho world height 5.49 đơn
+  // vị — GẤP ~14 LẦN chiều cao nhân vật (characterHeightUnits=1.6)! Model gốc cao 9.98 đơn vị riêng (đo
+  // qua Box3 trên bounding box thật của mesh, không đoán) — tính lại: muốn túi+dây đeo cao ước
+  // ~25% chiều cao người (~0.4 world unit, hợp lý cho dây đeo chéo thật từ vai xuống hông) thì
+  // scale = 0.4/9.98 ≈ 0.04. Vẫn cần chỉnh lại qua slider sau khi gắn nếu nhìn chưa đúng tỉ lệ (hệ số
+  // trên là TÍNH TOÁN có cơ sở, không phải đoán mò, nhưng "đẹp mắt" cuối cùng vẫn cần mắt người quyết).
+  // Chưa có thumbnail riêng (chưa cài Blender headless để tự render như các prop khác) — tạm dùng fallback
+  // icon chung (xem renderAddItemsPanel, preset.thumbUrl undefined).
+  { key: "prop-bag-crossbody", label: "Túi đeo chéo", color: "#eab308", modelUrl: "/models/props/bag-crossbody.glb", scale: 0.04, rawScale: true },
 ];
 
 // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Cameras": "khi bấm vào nút camera sẽ xổ ra các chức năng
@@ -289,6 +328,13 @@ export default function ThreeDBuilderClient() {
   const [horizonY, setHorizonY] = useState(0.5);
   const [buildingBlockout, setBuildingBlockout] = useState(false);
   const [bgError, setBgError] = useState<string | null>(null);
+  // THÊM (phản hồi thật user: "kiểm tra thời gian đính kèm ảnh bối cảnh lâu" — đo thật log server, upload
+  // chỉ mất ~1-2s, KHÔNG thật sự chậm, nhưng handleBackgroundFile không hề hiện báo hiệu đang tải nào (cố
+  // ý bỏ overlay "Đang dựng khối 3D..." trước đây vì đó dành riêng cho SAM-3, xem comment ở
+  // handleBackgroundFile) — khoảng trống 1-2s không có phản hồi gì khiến trông như bị treo. Thêm cờ nhẹ
+  // RIÊNG cho đúng bước tải ảnh lên (khác hẳn buildingBlockout), chỉ đổi 1 dòng chữ nhỏ, không phải
+  // overlay to như "Đang dựng khối 3D".
+  const [bgUploading, setBgUploading] = useState(false);
   // SỬA (phản hồi thật user: "làm thêm nút 1 chọn vị trí") — modal xem trước ảnh 2D đã chọn, mở khi bấm
   // "Chọn vị trí" trong panel Background; khung 3D THẬT đã luôn hiện sẵn ở giữa trang (khác hẳn trang
   // "Video từ ý tưởng" vốn không có khung 3D thường trực, phải nhúng riêng 1 bản 3D vào trong modal) —
@@ -303,9 +349,100 @@ export default function ThreeDBuilderClient() {
   // không tải ảnh mới — dùng lại backgroundUrl hiện có trong trường hợp đó).
   const [scenePromptText, setScenePromptText] = useState("");
   const [scenePromptImageFile, setScenePromptImageFile] = useState<File | null>(null);
+  // THÊM (phản hồi thật user: "đưa 1 đoạn video vào để AI tham khảo tạo đường đi của camera giống trong
+  // video" — xác nhận "có") — video KHÔNG tự tải lên Storage (chỉ dùng 1 lần duy nhất cho đúng lượt gọi
+  // AI này, không cần lưu lại lâu dài) — trích vài khung hình ngay trên trình duyệt (xem
+  // extractVideoFrames) rồi gửi kèm "cameraRefFrames" cho ai-scene-plan.
+  const [cameraRefVideoFile, setCameraRefVideoFile] = useState<File | null>(null);
   const [scenePromptModel, setScenePromptModel] = useState<string>(SCENE_PROMPT_MODELS[0].id);
   const [scenePromptLoading, setScenePromptLoading] = useState(false);
   const [scenePromptError, setScenePromptError] = useState<string | null>(null);
+  // THÊM (phản hồi thật user: "...không xem lại được" — chuỗi camera AI vừa dựng (tiến vào/orbit/cut-to)
+  // trước đây chạy xong là MẤT luôn, không có cách nào gọi lại đúng y hệt lần nữa) — lưu lại chuỗi (đã
+  // resolve sẵn targetUrl thật) để nút "Xem lại" gọi lại playCameraSequenceWhenReady bất kỳ lúc nào, không
+  // cần gõ lại prompt/gọi lại AI.
+  type CameraStepClient = { type: string; targetUrl?: string; durationSeconds?: number; framing?: "full" | "upper" };
+  const [lastCameraSequence, setLastCameraSequence] = useState<CameraStepClient[]>([]);
+  // THÊM (phản hồi thật user: "làm thật chức năng Timeline" — track Transform của camera trước đây chỉ
+  // vẽ 1 keyframe cứng, giả) — ghi lại ĐÚNG chuỗi camera vừa chạy thành 1 "dải" thật trên track Transform
+  // của ĐÚNG camera đó (giống hệt cách track Motion hiện dải "Ngồi"), keyed theo cameraId — kéo playhead
+  // qua dải này (xem seekSceneToTime) gọi stageRef.current?.setCameraSequenceAtTime để camera thật sự di
+  // chuyển đúng quỹ đạo tại mốc giây đó, không animation, xác định (deterministic).
+  type CameraSequenceRecord = {
+    steps: CameraStepClient[];
+    startPos: { x: number; y: number; z: number };
+    startQuat: { x: number; y: number; z: number; w: number };
+    start: number;
+    end: number;
+  };
+  const [cameraSequenceByCam, setCameraSequenceByCam] = useState<Record<string, CameraSequenceRecord>>({});
+  // THÊM (phản hồi thật user: "sao em không làm trên timeline để xem lại" — chuỗi dáng từ video chạy
+  // xong trước đây KHÔNG hề ghi lại gì cả, mất luôn, không scrub lại được — khác hẳn camera đã có dải
+  // "Camera move" từ trước) — ghi lại y hệt cách camera đã làm: 1 "dải" thật trên track Transform của
+  // ĐÚNG nhân vật đó, kéo playhead qua sẽ gọi getPoseAtTime tính lại dáng tại đúng mốc giây — xem
+  // registerPoseSequence + chỗ render track + seekSceneToTime.
+  type PoseSequenceRecord = {
+    keyframes: { t: number; angles: EstimatedPose; hipScreen?: { x: number; y: number }; depth?: number }[];
+    start: number;
+    end: number;
+    baseX: number;
+    baseY: number;
+  };
+  const [poseSequenceByChar, setPoseSequenceByChar] = useState<Record<string, PoseSequenceRecord>>({});
+  // SỬA (phản hồi thật user, prompt điện ảnh thật: "thời gian chuyển động của camera là 20s nhưng camera
+  // chỉ chuyển động có 8s" — AI/khách đã chỉ định rõ số giây riêng từng giai đoạn (vd "0-4 giây", "4-11
+  // giây"...), nhưng trước đây hàm này LUÔN dùng mặc định cố định, bỏ qua hẳn con số thật đó) — ưu tiên
+  // `durationSeconds` của CHÍNH bước đó nếu có, PHẢI khớp đúng getCameraStepDurationSec ở
+  // LocationPositionStage3D.tsx (cùng quy tắc: orbit mặc định 5s, cut-to mặc định 0.3s, còn lại 2.4s =
+  // CAMERA_MOVE_DURATION_MS/1000, chỉ dùng khi bước đó KHÔNG có durationSeconds riêng).
+  function getCameraStepDurationSecClient(step: CameraStepClient): number {
+    if (step.durationSeconds !== undefined) return step.durationSeconds;
+    if (step.type === "orbit") return 5;
+    if (step.type === "cut-to") return 0.3;
+    return 2.4;
+  }
+  // Ghi 1 kết quả playCameraSequence[WhenReady] vừa chạy xong thành 1 "dải" thật trên track Timeline của
+  // ĐÚNG camera đó — dùng chung cho cả lần "Tạo" đầu tiên lẫn mỗi lần bấm "Xem lại" (ghi đè lại record cũ
+  // của CHÍNH camera đó nếu trùng id, không cộng dồn thêm dải mới mỗi lần replay).
+  function registerCameraSequence(
+    result: { cameraId: string; startPos: { x: number; y: number; z: number }; startQuat: { x: number; y: number; z: number; w: number } } | null,
+    steps: CameraStepClient[]
+  ) {
+    if (!result) return;
+    const totalDuration = steps.reduce((sum, s) => sum + getCameraStepDurationSecClient(s), 0);
+    const start = timelineCurrentS;
+    const end = start + totalDuration;
+    setCameraSequenceByCam((prev) => ({
+      ...prev,
+      [result.cameraId]: { steps, startPos: result.startPos, startQuat: result.startQuat, start, end },
+    }));
+    // SỬA (phản hồi thật user, gửi ảnh khoanh đỏ ô "End": "nếu trong này đã chọn là 2s thì ô mũi tên đỏ
+    // cũng sẽ tự động nhảy về 2s" — ô "End" (thước thời gian Timeline) trước đây hoàn toàn độc lập, không
+    // tự khớp theo đúng độ dài chuỗi camera thật vừa tạo, luôn đứng yên ở giá trị cũ (mặc định 30s) dù
+    // chuỗi vừa tạo chỉ dài 2s — tự cập nhật luôn thành đúng độ dài chuỗi vừa tạo (làm tròn lên số giây
+    // nguyên gần nhất cho thước hiển thị gọn), để khung nhìn Timeline luôn khớp đúng nội dung thật.
+    const newTimelineEndS = Math.max(1, Math.ceil(end));
+    setTimelineEndS(newTimelineEndS);
+    // SỬA (phản hồi thật user, gửi ảnh: "thanh Motion bị lấn ra ngoài" — thước Timeline co lại (vd 30s ->
+    // 2s) nhưng khoảng Motion/Path của nhân vật ĐÃ ĐẶT TỪ TRƯỚC (lúc thước còn dài 30s, mặc định 8s) vẫn
+    // giữ nguyên số giây cũ — vẽ theo % trên thước MỚI ngắn hơn hẳn nên tràn ra ngoài hẳn khung nhìn. Co
+    // lại (clamp, không xoá hẳn) MỌI khoảng đang vượt quá thước mới, giữ nguyên "start", chỉ kéo "end" về
+    // đúng giới hạn mới — không đụng tới khoảng nào vẫn còn nằm gọn trong thước mới.
+    setMotionRangeByChar((prev) => {
+      const next = { ...prev };
+      for (const url in next) {
+        if (next[url].end > newTimelineEndS) next[url] = { ...next[url], end: Math.max(next[url].start, newTimelineEndS) };
+      }
+      return next;
+    });
+    setPathRangeByChar((prev) => {
+      const next = { ...prev };
+      for (const url in next) {
+        if (next[url].end > newTimelineEndS) next[url] = { ...next[url], end: Math.max(next[url].start, newTimelineEndS) };
+      }
+      return next;
+    });
+  }
   // SỬA (phản hồi thật user, khoanh đỏ 2 mũi tên trên/dưới khối prompt: "nhấn mũi tên bên dưới cho khối
   // viết prompt trôi xuống dưới cho đến đường kẻ màu trắng ngăn khối viết prompt với character... muốn
   // hiện hết như hiện tại thì nhấn mũi tên phần trên") — thu gọn CHỈ còn hàng chip (character/camera/
@@ -372,6 +509,33 @@ export default function ThreeDBuilderClient() {
   const [renamingChar, setRenamingChar] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const selectedChar = characters.find((c) => c.url === selectedCharacterUrl) ?? null;
+  // THÊM (phản hồi thật user: "có cách nào gắn cho nhân vật đeo túi được không" + "phải xoay theo nhân
+  // vật" — xem attachPropToCharacter/LocationPositionStage3DHandle) — chọn xong (nhân vật + vị trí xương)
+  // thì GẮN NGAY (gọi stageRef.current?.attachPropToCharacter), vị trí/góc xoay lệch lưu ở đây (React
+  // state) để UI slider điều khiển trực tiếp — nguồn-sự-thật DUY NHẤT nằm ở LocationPositionStage3D
+  // (propAttachmentsRef), state ở đây chỉ phản chiếu lại để hiện slider đúng giá trị hiện tại.
+  // SỬA (lỗi thật phát hiện lúc test: vừa chọn nhân vật trong dropdown — CHƯA bấm "Gắn" — panel đã nhảy
+  // sang giao diện "đã gắn" kèm slider, vì trước đây dùng CHUNG 1 state cho cả "đang chọn tạm trong
+  // dropdown" lẫn "đã thật sự gắn") — tách riêng 2 state: propPendingTargetUrl (lựa chọn tạm trong
+  // dropdown, CHƯA có hiệu lực) và propAttachedTargetUrl (đã THẬT SỰ gắn, phản chiếu đúng
+  // propAttachmentsRef bên LocationPositionStage3D — nguồn-sự-thật duy nhất).
+  const [propPendingTargetUrl, setPropPendingTargetUrl] = useState<string | null>(null);
+  const [propAttachedTargetUrl, setPropAttachedTargetUrl] = useState<string | null>(null);
+  const [propAttachBoneLabel, setPropAttachBoneLabel] = useState<string>("hips");
+  const [propAttachOffsetPos, setPropAttachOffsetPos] = useState<[number, number, number]>([0.15, 0, 0.05]);
+  const [propAttachOffsetRotDeg, setPropAttachOffsetRotDeg] = useState<[number, number, number]>([0, 0, 0]);
+  // Đổi sang chọn đồ vật KHÁC (hoặc bỏ chọn) — đọc lại trạng thái gắn THẬT từ LocationPositionStage3D
+  // (propAttachmentsRef là nguồn-sự-thật duy nhất) để UI hiện đúng (đã gắn hay chưa, vào nhân vật nào) —
+  // tránh hiện sai (vd còn nhớ panel của đồ vật được chọn TRƯỚC ĐÓ).
+  useEffect(() => {
+    setPropPendingTargetUrl(null);
+    if (!selectedCharacterUrl) {
+      setPropAttachedTargetUrl(null);
+      return;
+    }
+    const att = stageRef.current?.getPropAttachment(selectedCharacterUrl) ?? null;
+    setPropAttachedTargetUrl(att?.characterUrl ?? null);
+  }, [selectedCharacterUrl]);
   // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Apply to / Select target / Select from viewport"
   // của topview.ai — "hãy làm 2 cái này") — trạng thái path ĐANG CHỌN + nhân vật đang gán làm đích, báo
   // ngược từ LocationPositionStage3D qua onPathSelect/onPathTargetChange (cùng pattern selectedCharacterUrl
@@ -380,7 +544,10 @@ export default function ThreeDBuilderClient() {
   // path đang chọn hay không" khi toàn hệ thống chỉ có 1 path duy nhất) + pathList để vẽ sidebar "Paths đã
   // vẽ" (chọn/xoá từng path) — xem onPathListChange/selectPathById/deletePathById trong LocationPositionStage3D.
   const [selectedPathId, setSelectedPathId] = useState<string | null>(null);
-  const [pathList, setPathList] = useState<{ id: string; name: string; targetUrl: string | null }[]>([]);
+  // SỬA (phản hồi thật user: "1 path cho phép gán nhiều đích cùng lúc") — thêm secondaryTargetUrls (danh
+  // sách nhân vật/camera KHÁC cũng đi dọc path này, ngoài đích chính targetUrl) — xem
+  // addPathSecondaryTarget/removePathSecondaryTarget bên LocationPositionStage3D.tsx.
+  const [pathList, setPathList] = useState<{ id: string; name: string; targetUrl: string | null; secondaryTargetUrls: string[] }[]>([]);
   const [pathTargetUrl, setPathTargetUrl] = useState<string | null>(null);
   // SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Transform" kiểu topview.ai — "làm thông số của
   // path") — Position/Rotation/Scale LIVE của path đang chọn, báo ngược qua onPathTransformChange, cùng
@@ -456,15 +623,397 @@ export default function ThreeDBuilderClient() {
   // (danh sách admin lưu sẵn, đã có — libraryPoses) và "local" (đọc trực tiếp 1 file .json khách tự chọn
   // trên máy, chính là file đã tải xuống qua nút "Lưu dáng" trong khung 3D) — không cần qua server, đọc
   // file ngay phía trình duyệt rồi áp thẳng lên nhân vật.
-  const [poseSourceTab, setPoseSourceTab] = useState<"local" | "database">("database");
+  const [poseSourceTab, setPoseSourceTab] = useState<"local" | "database" | "photo">("database");
   const [localPoseError, setLocalPoseError] = useState<string | null>(null);
   const localPoseFileInputRef = useRef<HTMLInputElement | null>(null);
+  // THÊM (tính năng "tạo dáng từ ảnh" — nguồn con thứ 3 của "Thư viện dáng") — user upload 1 ảnh người
+  // đang tạo dáng, gọi /api/story-video/ai-pose-estimate (vision LLM ước lượng góc khớp), áp lên nhân
+  // vật đang chọn (hoặc tự thêm 1 nhân vật mới nếu chưa chọn ai — xem spawnCharacterAndApplyPose, cùng
+  // tinh thần với 2 nguồn con kia).
+  const [poseFromPhotoLoading, setPoseFromPhotoLoading] = useState(false);
+  const [poseFromPhotoError, setPoseFromPhotoError] = useState<string | null>(null);
+  // THÊM (phản hồi thật user: "anh có thể đảo các model với nhau để thử" — route ai-pose-estimate đã
+  // nhận sẵn tham số model + ALLOWED_MODELS whitelist từ trước, nhưng chưa có chỗ nào trên UI cho đổi —
+  // luôn gọi mặc định (GPT-5.1) — thêm dropdown để tự chọn model đối chiếu kết quả, không cần sửa code
+  // mỗi lần muốn thử model khác. Danh sách PHẢI khớp ALLOWED_MODELS ở route — không tự thêm model lạ ở
+  // đây, route sẽ fallback về mặc định nếu gửi model không nằm trong whitelist.
+  const POSE_PHOTO_MODELS: { value: string; label: string }[] = [
+    { value: "openai/gpt-5.1", label: "GPT-5.1 (mặc định)" },
+    { value: "anthropic/claude-sonnet-4.6", label: "Claude Sonnet 4.6" },
+    { value: "google/gemini-3-flash-preview", label: "Gemini 3 Flash" },
+  ];
+  const [poseFromPhotoModel, setPoseFromPhotoModel] = useState(POSE_PHOTO_MODELS[0].value);
+  const posePhotoFileInputRef = useRef<HTMLInputElement | null>(null);
+  // THÊM (phản hồi thật user: "có phương pháp nào so sánh sự khác nhau của 3D và ảnh 2D không") — chụp
+  // màn hình nhân vật 3D đang xem (renderCameraSnapshot với EXPORT_CURRENT_VIEW_ID = đúng góc camera user
+  // đang orbit), gửi kèm referencePhotoUrl đã lưu lúc tạo dáng cho route so sánh (vision LLM) — cần user
+  // tự xoay camera 3D về góc nhìn rõ nhất trước khi bấm, vì không biết trước góc nào là "đẹp nhất".
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareResult, setCompareResult] = useState<string | null>(null);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  // THÊM (phản hồi thật user: "bây giờ đã có nhận biết sự khác biệt, có cách nào sửa thêm 3D theo chỉ
+  // dẫn đó không" — đóng vòng lặp "phát hiện → sửa" bằng 1 cú click, không bắt user tự tay chỉnh từng
+  // khớp theo mô tả bằng lời) — lưu lại dáng đã sửa (+ bodyYaw) mà compare-pose trả về kèm đoạn so
+  // sánh, để nút "Áp dụng sửa đổi" riêng dùng applyEstimatedPose y hệt luồng "tạo dáng từ ảnh" ban đầu.
+  const [compareCorrectedPose, setCompareCorrectedPose] = useState<EstimatedPose | null>(null);
+  const [compareCorrectedBodyYaw, setCompareCorrectedBodyYaw] = useState(0);
+  const [compareApplyError, setCompareApplyError] = useState<string | null>(null);
+  // THÊM (phản hồi thật user: "GPT-5.1 anh thấy nhiều lần sai so với các model khác" — trước đây cố
+  // định 1 model, giờ cho chọn giống hệt dropdown POSE_PHOTO_MODELS bên "Từ ảnh" — dùng lại CHÍNH mảng
+  // đó, không tạo danh sách riêng, vì route compare-pose giờ nhận ĐÚNG whitelist ALLOWED_MODELS giống
+  // ai-pose-estimate/route.ts).
+  const [compareModel, setCompareModel] = useState(POSE_PHOTO_MODELS[0].value);
+  async function handleComparePose() {
+    if (!selectedChar?.referencePhotoUrl) return;
+    setCompareLoading(true);
+    setCompareError(null);
+    setCompareResult(null);
+    setCompareCorrectedPose(null);
+    setCompareApplyError(null);
+    try {
+      const renderedImageUrl = stageRef.current?.renderCameraSnapshot(EXPORT_CURRENT_VIEW_ID, 1024, 1024);
+      if (!renderedImageUrl) throw new Error("Không chụp được ảnh khung 3D hiện tại");
+      const res = await fetch("/api/story-video/compare-pose", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ originalImageUrl: selectedChar.referencePhotoUrl, renderedImageUrl, model: compareModel }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Không so sánh được");
+      setCompareResult(data.comparison);
+      if (data.correctedPose) {
+        setCompareCorrectedPose(data.correctedPose as EstimatedPose);
+        setCompareCorrectedBodyYaw(typeof data.bodyYaw === "number" ? data.bodyYaw : 0);
+      }
+    } catch (err) {
+      setCompareError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    } finally {
+      setCompareLoading(false);
+    }
+  }
+  function handleApplyCorrectedPose() {
+    if (!selectedChar || !compareCorrectedPose) return;
+    setCompareApplyError(null);
+    try {
+      stageRef.current?.applyEstimatedPose(selectedChar.url, compareCorrectedPose);
+      handleCharacterRotate(selectedChar.url, (compareCorrectedBodyYaw * Math.PI) / 180);
+      stageRef.current?.focusViewCounteringTwist(compareCorrectedPose.spine.twist, compareCorrectedBodyYaw);
+    } catch (err) {
+      setCompareApplyError(err instanceof Error ? err.message : "Không áp dụng được");
+    }
+  }
+  // THÊM (phản hồi thật user: "có cách nào nhận biết ảnh tham khảo là nam hay nữ để chọn đúng nhân vật
+  // 3D" — cả 3 luồng "tạo dáng từ ảnh" trước giờ LUÔN spawn mặc định preset đầu tiên (allCharacterPresets[0]
+  // = "Nam") khi chưa chọn sẵn nhân vật nào, không hề nhìn ảnh) — route RIÊNG (/api/story-video/
+  // detect-gender, model nhẹ cố định) chỉ phân loại 1 từ nam/nữ, dùng CHUNG cho cả 3 luồng (kể cả luồng
+  // MediaPipe thuần client-side — MediaPipe chỉ cho toạ độ khớp, không phân loại được giới tính, nên vẫn
+  // cần gọi route này riêng). Lỗi phân loại (mạng/parse) không chặn tính năng chính — fallback về preset
+  // "Nam" (hành vi cũ) nếu gọi lỗi, giống cách route tự fallback "nam" khi AI lỗi.
+  async function spawnCharacterMatchingGender(imageUrl: string): Promise<string> {
+    let gender: "nam" | "nu" = "nam";
+    try {
+      const res = await fetch("/api/story-video/detect-gender", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageUrl }),
+      });
+      const data = await res.json();
+      if (data?.gender === "nu") gender = "nu";
+    } catch {
+      // bỏ qua lỗi — dùng mặc định "nam" đã gán ở trên, không chặn spawn nhân vật.
+    }
+    const preset = allCharacterPresets.find((p) => p.label === (gender === "nu" ? "Nữ" : "Nam")) ?? allCharacterPresets[0];
+    const newUrl = addCharacter(preset);
+    handleCharacterSelect(newUrl);
+    return newUrl;
+  }
+  // THÊM (phản hồi thật user: "có cách nào để mình không phải đánh dấu các khớp thủ công không" — xem
+  // estimatePoseFromImageMediaPipe) — nút "tự động" chạy MediaPipe ngay trong trình duyệt, KHÔNG gọi
+  // server/AI LLM/Fal.ai gì cả, miễn phí + tức thời.
+  const [mediaPipePhotoLoading, setMediaPipePhotoLoading] = useState(false);
+  const [mediaPipePhotoError, setMediaPipePhotoError] = useState<string | null>(null);
+  // THÊM (phản hồi thật user: "ảnh có chân/tay che khuất sẽ bị đoán sai, có cách khắc phục không" — xem
+  // computeLimbVisibility) — cảnh báo RIÊNG (không phải lỗi chặn kết quả) khi 1 chi có độ tin cậy thấp,
+  // để user biết nên dùng "Click khớp tay" thủ công bù lại cho ĐÚNG chi đó thay vì tin nhầm kết quả.
+  const [mediaPipeLowConfidenceWarning, setMediaPipeLowConfidenceWarning] = useState<string | null>(null);
+  // SỬA (lỗi thật user phát hiện: đúng ảnh hoa, chân phải vẫn ra dáng đá bịa dù đã có cơ chế ép về 0 —
+  // đo trực tiếp bằng MediaPipe trên ĐÚNG ảnh đó: legRight = min(hip 0.9999, knee 0.894, ankle 0.614) =
+  // 0.614 — VƯỢT ngưỡng 0.5 cũ dù chân hoàn toàn không xuất hiện trong ảnh (ảnh cắt ngang eo). Nâng lên
+  // 0.7 dựa trên số đo thật này (không phải đoán hằng số) — đủ cao để bắt đúng case 0.614 vừa đo được.
+  const VISIBILITY_WARN_THRESHOLD = 0.7;
+  const mediaPipePhotoFileInputRef = useRef<HTMLInputElement | null>(null);
+  async function handleMediaPipePhotoFile(file: File) {
+    setMediaPipePhotoError(null);
+    setMediaPipeLowConfidenceWarning(null);
+    setMediaPipePhotoLoading(true);
+    try {
+      const result = await estimatePoseFromImageMediaPipe(file);
+      if (!result) throw new Error("Không nhận diện được người trong ảnh (thử ảnh rõ hơn, hoặc dùng cách click khớp thủ công bên dưới).");
+      const { pose: rawAngles, bodyYaw, visibility } = result;
+      const LIMB_LABELS: Record<keyof typeof visibility, string> = {
+        armLeft: "tay trái",
+        armRight: "tay phải",
+        legLeft: "chân trái",
+        legRight: "chân phải",
+      };
+      const lowConfidenceKeys = (Object.keys(visibility) as (keyof typeof visibility)[]).filter(
+        (k) => visibility[k] < VISIBILITY_WARN_THRESHOLD
+      );
+      // SỬA (phản hồi thật user: "em chú ý đến chân nhưng lại bỏ tay — hình 2D hoàn toàn nhìn thấy tay
+      // nhưng em dựng tay lại áp sát thân" — lỗi thật: ép CẢ TAY về tư thế trung tính chỉ vì điểm tin cậy
+      // NGỮ NGHĨA (semantic visibility) của MediaPipe thấp, dù tay THỰC SỰ xuất hiện rõ trong ảnh (chỉ bị
+      // tay áo phồng/chuyển động mờ làm giảm độ tự tin, KHÁC HẲN trường hợp chân — chân có bằng chứng HÌNH
+      // HỌC chắc chắn không nằm trong khung hình, xem HIP_NEAR_BOTTOM_EDGE ở estimatePoseFromImageMediaPipe).
+      // CHỈ ép về trung tính cho CHÂN (có bằng chứng hình học đáng tin), TAY luôn tin theo số MediaPipe tự
+      // đoán (rawAngles), dù độ tin cậy thấp — giữ cảnh báo cho CẢ 4 chi để user biết, nhưng KHÔNG còn ép
+      // số riêng cho tay nữa (đổi "lowConfidenceKeys" dùng cho ÁP SỐ → chỉ còn legLeft/legRight).
+      const forceNeutralKeys = lowConfidenceKeys.filter((k) => k === "legLeft" || k === "legRight");
+      const angles: EstimatedPose = {
+        ...rawAngles,
+        legLeft: forceNeutralKeys.includes("legLeft") ? { raise: 0, outward: 0, kneeBend: 0 } : rawAngles.legLeft,
+        legRight: forceNeutralKeys.includes("legRight") ? { raise: 0, outward: 0, kneeBend: 0 } : rawAngles.legRight,
+      };
+      if (lowConfidenceKeys.length > 0) {
+        const lowConfidenceLabels = lowConfidenceKeys.map((k) => LIMB_LABELS[k]);
+        const forceNeutralLabels = forceNeutralKeys.map((k) => LIMB_LABELS[k]);
+        const warnOnlyLabels = lowConfidenceLabels.filter((l) => !forceNeutralLabels.includes(l));
+        const parts: string[] = [];
+        if (forceNeutralLabels.length > 0) {
+          parts.push(`${forceNeutralLabels.join(", ")} chắc chắn ngoài khung hình (hông đã ở mép ảnh) — đã đặt về tư thế đứng thẳng thay vì đoán mù.`);
+        }
+        if (warnOnlyLabels.length > 0) {
+          parts.push(`${warnOnlyLabels.join(", ")} có độ tin cậy thấp (có thể do tay áo/chuyển động mờ) — vẫn áp số MediaPipe tự đoán, nhưng kiểm tra lại nếu thấy chưa đúng, dùng "Click khớp tay trên ảnh" để chỉnh chính xác hơn.`);
+        }
+        setMediaPipeLowConfidenceWarning(parts.join(" "));
+      }
+      // THÊM (nhận biết giới tính ảnh tham khảo) — luồng này không gọi AI gì cả (100% MediaPipe local),
+      // nên khi cần spawn nhân vật mới PHẢI tự upload ảnh lên để route detect-gender có URL công khai gọi
+      // vision model — chỉ upload khi THỰC SỰ cần spawn (đã chọn sẵn nhân vật thì khỏi tốn lượt upload/gọi).
+      // SỬA (tính năng "so sánh 3D với ảnh gốc") — đọc dataUrl LUÔN (đọc file local, không tốn mạng), kể
+      // cả khi đã chọn sẵn nhân vật (trước đây chỉ đọc khi cần spawn) — để lưu lại referencePhotoUrl bất
+      // kể nhánh nào, nút "So sánh với ảnh gốc" cần ảnh này. data: URL dùng thẳng được cho OpenRouter
+      // (xem callOpenRouter/cropZoomArm ở ai-pose-estimate/route.ts đã làm y hệt), không cần upload lên
+      // Supabase storage chỉ để so sánh.
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      let charUrl: string;
+      if (selectedChar) {
+        charUrl = selectedChar.url;
+      } else {
+        const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
+        charUrl = await spawnCharacterMatchingGender(publicUrl);
+      }
+      stageRef.current?.applyEstimatedPoseWhenReady(charUrl, angles);
+      // THÊM (phản hồi thật user: "ảnh quay nghiêng nhưng lúc nào dựng cũng chính diện") — xoay TOÀN THÂN
+      // nhân vật khớp hướng camera trong ảnh gốc, không chỉ góc khớp — dùng ĐÚNG lever "Rotation Y" đã có
+      // sẵn trong panel Transform (handleCharacterRotate), chỉ gọi bằng code thay vì gõ tay.
+      handleCharacterRotate(charUrl, (bodyYaw * Math.PI) / 180);
+      setCharacterReferencePhoto(charUrl, dataUrl);
+      stageRef.current?.focusViewCounteringTwist(angles.spine.twist, bodyYaw);
+    } catch (err) {
+      setMediaPipePhotoError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    } finally {
+      setMediaPipePhotoLoading(false);
+    }
+  }
+  // THÊM (nghiên cứu theo yêu cầu user: "SAM 3D Body (Meta)" — xem kế hoạch đã lưu, lỗi gốc rễ của cả
+  // AI LLM lẫn MediaPipe là nhầm trái/phải khi quay lưng + bịa dáng khi bị che) — nguồn THỨ 3 (THỬ
+  // NGHIỆM, song song, không thay 2 nguồn cũ), gọi route mới /api/story-video/sam3d-pose-estimate (model
+  // human-mesh-recovery chuyên dụng của Meta qua fal.ai, trả toạ độ 3D THẬT thay vì số AI đoán bằng mắt).
+  // Cần upload ảnh lấy URL công khai (khác MediaPipe chạy local) vì Fal.ai cần fetch được ảnh, không nhận
+  // data: URI như OpenRouter.
+  const sam3dPhotoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [sam3dPhotoLoading, setSam3dPhotoLoading] = useState(false);
+  const [sam3dPhotoError, setSam3dPhotoError] = useState<string | null>(null);
+  async function handleSam3dPhotoFile(file: File) {
+    setSam3dPhotoError(null);
+    setSam3dPhotoLoading(true);
+    try {
+      // SỬA (phản hồi thật user: "giảm dung lượng ảnh để gửi đi nhanh hơn" — đo thật thấy upload chiếm
+      // 1.7-2.7s trong tổng ~10-13s của nút này) — nén/giảm kích thước ảnh TRƯỚC khi upload, dùng lại đúng
+      // resizeImageFile đã có sẵn (maxDim 1800, ~1.5MB) — ảnh pose chỉ cần đủ rõ khớp xương, không cần giữ
+      // nguyên ảnh gốc chụp điện thoại có thể vài chục MB.
+      const resizedFile = await resizeImageFile(file);
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(resizedFile);
+      });
+      const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
+      const res = await fetch("/api/story-video/sam3d-pose-estimate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageUrl: publicUrl }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Không phân tích được dáng trong ảnh");
+      const angles = data as EstimatedPose;
+      const bodyYaw = typeof data.bodyYaw === "number" ? data.bodyYaw : 0;
+      let charUrl: string;
+      if (selectedChar) {
+        charUrl = selectedChar.url;
+        stageRef.current?.applyEstimatedPose(charUrl, angles);
+      } else {
+        charUrl = await spawnCharacterAndApplyEstimatedPose(publicUrl, angles);
+      }
+      handleCharacterRotate(charUrl, (bodyYaw * Math.PI) / 180);
+      setCharacterReferencePhoto(charUrl, publicUrl);
+      stageRef.current?.focusViewCounteringTwist(angles.spine.twist, bodyYaw);
+    } catch (err) {
+      setSam3dPhotoError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    } finally {
+      setSam3dPhotoLoading(false);
+    }
+  }
+  // THÊM (phản hồi thật user: "thử cách A trước" — sau khi phân tích vì sao chân AI đoán đúng cao còn tay
+  // luôn sai (occlusion/foreshortening/biến thiên tư thế nhiều hơn hẳn) — CÁCH KHÁC cho riêng TAY: thay vì
+  // AI đoán góc 3D bằng mắt, NGƯỜI THẬT click 6 điểm khớp (vai/khuỷu/cổ tay x2 bên) trực tiếp lên ảnh —
+  // click 2D rất đáng tin (mắt người click đúng pixel khớp), chỉ còn ĐỘ SÂU (điểm nào gần/xa camera hơn)
+  // cần model ước lượng (route mới /api/story-video/ai-pose-from-clicks, dùng ĐỘ DÀI XƯƠNG THẬT của nhân
+  // vật để hiệu chỉnh tỉ lệ độ sâu — tính toán, không đoán hằng số). Spine/neck/leg vẫn dùng AI ước lượng
+  // như cũ (đã đủ chính xác, không cần đổi) — chỉ OVERRIDE riêng armLeft/armRight bằng kết quả click.
+  type ArmPointKey = "leftShoulder" | "rightShoulder" | "leftElbow" | "leftWrist" | "rightElbow" | "rightWrist";
+  const ARM_CLICK_STEPS: { key: ArmPointKey; label: string }[] = [
+    { key: "leftShoulder", label: "Vai TRÁI của người trong ảnh (vai bên phải màn hình nếu họ quay mặt vào bạn)" },
+    { key: "leftElbow", label: "Khuỷu tay TRÁI" },
+    { key: "leftWrist", label: "Cổ tay TRÁI" },
+    { key: "rightShoulder", label: "Vai PHẢI của người trong ảnh (vai bên trái màn hình nếu họ quay mặt vào bạn)" },
+    { key: "rightElbow", label: "Khuỷu tay PHẢI" },
+    { key: "rightWrist", label: "Cổ tay PHẢI" },
+  ];
+  const [armClickModal, setArmClickModal] = useState<{
+    imageUrl: string;
+    points: Partial<Record<ArmPointKey, { x: number; y: number }>>;
+    step: number;
+  } | null>(null);
+  const [armClickLoading, setArmClickLoading] = useState(false);
+  const [armClickError, setArmClickError] = useState<string | null>(null);
+  const armClickFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  async function handleArmClickFile(file: File) {
+    setArmClickError(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
+      setArmClickModal({ imageUrl: publicUrl, points: {}, step: 0 });
+    } catch (err) {
+      setArmClickError(err instanceof Error ? err.message : "Có lỗi xảy ra khi tải ảnh lên");
+    }
+  }
+
+  function handleArmClickImageClick(e: React.MouseEvent<HTMLImageElement>) {
+    if (!armClickModal || armClickModal.step >= ARM_CLICK_STEPS.length) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    const stepKey = ARM_CLICK_STEPS[armClickModal.step].key;
+    setArmClickModal({
+      ...armClickModal,
+      points: { ...armClickModal.points, [stepKey]: { x, y } },
+      step: armClickModal.step + 1,
+    });
+  }
+
+  function handleArmClickUndo() {
+    if (!armClickModal || armClickModal.step === 0) return;
+    const prevKey = ARM_CLICK_STEPS[armClickModal.step - 1].key;
+    const newPoints = { ...armClickModal.points };
+    delete newPoints[prevKey];
+    setArmClickModal({ ...armClickModal, points: newPoints, step: armClickModal.step - 1 });
+  }
+
+  // Đợi model .glb nhân vật tải xong rồi mới đọc được độ dài xương thật — cùng kiểu polling đã dùng cho
+  // applyEstimatedPoseWhenReady (nhân vật vừa thêm, characterIKRef chưa chắc có entry kịp lúc gọi).
+  function getArmBoneLengthsWhenReady(characterUrl: string): Promise<{
+    left: { upper: number; lower: number };
+    right: { upper: number; lower: number };
+  } | null> {
+    return new Promise((resolve) => {
+      const deadline = performance.now() + 5000;
+      const tryGet = () => {
+        const result = stageRef.current?.getArmBoneLengths(characterUrl) ?? null;
+        if (result) return resolve(result);
+        if (performance.now() > deadline) return resolve(null);
+        setTimeout(tryGet, 100);
+      };
+      tryGet();
+    });
+  }
+
+  async function handleArmClickSubmit() {
+    if (!armClickModal) return;
+    const points = armClickModal.points as Record<ArmPointKey, { x: number; y: number }>;
+    if (ARM_CLICK_STEPS.some((s) => !points[s.key])) return;
+
+    setArmClickLoading(true);
+    setArmClickError(null);
+    try {
+      const charUrl = selectedChar ? selectedChar.url : await spawnCharacterMatchingGender(armClickModal.imageUrl);
+
+      const boneLengths = await getArmBoneLengthsWhenReady(charUrl);
+      if (!boneLengths) throw new Error("Không đọc được độ dài xương tay của nhân vật — thử lại");
+
+      const [aiRes, clickRes] = await Promise.all([
+        fetch("/api/story-video/ai-pose-estimate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ imageUrl: armClickModal.imageUrl, model: poseFromPhotoModel }),
+        }),
+        fetch("/api/story-video/ai-pose-from-clicks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ imageUrl: armClickModal.imageUrl, points, boneLengths }),
+        }),
+      ]);
+      const aiData = await aiRes.json();
+      if (!aiRes.ok) throw new Error(aiData.error ?? "Không phân tích được dáng trong ảnh (spine/neck/leg)");
+      const clickData = await clickRes.json();
+      if (!clickRes.ok) throw new Error(clickData.error ?? "Không tính được toạ độ tay từ điểm click");
+
+      const finalPose: EstimatedPose = { ...(aiData as EstimatedPose), armLeft: clickData.armLeft, armRight: clickData.armRight };
+      stageRef.current?.applyEstimatedPose(charUrl, finalPose);
+      // THÊM (phản hồi thật user: "ảnh quay nghiêng nhưng lúc nào dựng cũng chính diện") — luồng này vẫn
+      // gọi ai-pose-estimate cho spine/neck/leg, nên bodyYaw cũng lấy từ ĐÚNG kết quả đó.
+      const bodyYaw = typeof aiData.bodyYaw === "number" ? aiData.bodyYaw : 0;
+      handleCharacterRotate(charUrl, (bodyYaw * Math.PI) / 180);
+      setCharacterReferencePhoto(charUrl, armClickModal.imageUrl);
+      stageRef.current?.focusViewCounteringTwist(finalPose.spine.twist, bodyYaw);
+      setArmClickModal(null);
+    } catch (err) {
+      setArmClickError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    } finally {
+      setArmClickLoading(false);
+    }
+  }
+  // THÊM (phản hồi thật user: "chưa cần cho nhân vật di chuyển, cần tái hiện lại 8 hình tĩnh cho anh coi"
+  // — xem lại TỪNG khung hình tĩnh đã trích, KHÔNG nội suy/chuyển động, để so sánh trực tiếp với từng
+  // khung của video gốc) — lưu lại chuỗi vừa trích + nhân vật đang áp, cho 1 bộ nút "◀ Khung N/8 ▶" bấm
+  // qua từng khung TĨNH riêng lẻ (gọi applyEstimatedPose với ĐÚNG keyframes[i].angles, không qua
+  // getPoseAtTime nội suy gì cả).
+  const [videoPoseDebug, setVideoPoseDebug] = useState<{ characterUrl: string; keyframes: PoseKeyframe[]; index: number; start: number } | null>(null);
 
   const [lightSettings, setLightSettings] = useState<LightSettings[] | null>(null);
   const [lightModalOpen, setLightModalOpen] = useState(false);
+  // SỬA (phản hồi thật user: "khi chỉnh đèn hiệu ứng bóng phải thể hiện ngay trên 3D để người chỉnh còn
+  // biết được, sau đó nhấn nút áp dụng" — đèn/bóng thật trong khung 3D chính (prop lightSettings truyền
+  // xuống LocationPositionStage3D) TRƯỚC ĐÂY chỉ đổi lúc bấm "Áp dụng". State RIÊNG này giữ giá trị ĐANG
+  // CHỈNH DỞ (cập nhật liên tục qua onPreview của LightSphereModal, xem JSX bên dưới) — null nghĩa là
+  // không đang chỉnh gì (đóng panel, hoặc vừa Áp dụng/Đóng xong), lúc đó khung 3D dùng lại `lightSettings`
+  // CHÍNH THỨC như cũ. Tách riêng khỏi `lightSettings` để nút "Đóng, không áp dụng" có thể HUỶ BỎ thay
+  // đổi đang xem thử (chỉ cần set về null, khung 3D tự quay lại đúng giá trị đã lưu trước đó).
+  const [previewLightSettings, setPreviewLightSettings] = useState<LightSettings[] | null>(null);
 
   const [characterLabels, setCharacterLabels] = useState(true);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   // SỬA (phản hồi thật user, gửi ảnh mẫu panel đồ vật: nút "Place on object") — ref điều khiển NGƯỢC từ
   // cha xuống con (xem LocationPositionStage3DHandle) — chỉ dùng cho lệnh "đặt lên vật khác", các lệnh
   // khác (đặt xuống sàn, xoá) đổi thẳng state `characters` ở đây là đủ, không cần qua ref.
@@ -510,7 +1059,204 @@ export default function ThreeDBuilderClient() {
   // ra đen). Giữ lại ĐÚNG phần an toàn (auto-chọn LÚC VỪA TẠO camera mới, xem selectCharacter gọi trong
   // setCameraView bên component 3D) — đã đủ để panel hiện ngay khi đặt camera mà không đụng tới vòng đời
   // bấm-chọn/bấm-chỗ-trống bình thường nữa.
-  const [exporting, setExporting] = useState(false);
+  // SỬA (phản hồi thật user, video mẫu topview.ai: dialog "Render preview" bấm từ nút Export — chọn
+  // camera + Current frame/Frame range + Resolution + Aspect ratio rồi Download/"Send to canvas", thay vì
+  // chụp thẳng canvas chính như trước — xem handleOpenExportModal, bỏ hẳn handleExport/canvasRef cũ vì
+  // renderCameraSnapshot tự dựng renderer riêng, không cần canvas chính nữa) — toàn bộ state của dialog mới.
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportOutputType, setExportOutputType] = useState<"image" | "video">("image");
+  const [exportCameraId, setExportCameraId] = useState("");
+  const [exportFrame, setExportFrame] = useState(0);
+  const [exportRangeStart, setExportRangeStart] = useState(0);
+  const [exportRangeEnd, setExportRangeEnd] = useState(150);
+  const [exportAspectKey, setExportAspectKey] = useState("16:9");
+  const [exportResolutionKey, setExportResolutionKey] = useState("1080p");
+  const [exportResultUrl, setExportResultUrl] = useState<string | null>(null);
+  const [exportRendering, setExportRendering] = useState(false);
+  // SỬA (phản hồi thật user: "có" — làm tiếp phần xuất Video) — kết quả video (object URL của Blob WebM,
+  // KHÁC hẳn exportResultUrl là data URL ảnh PNG) + trạng thái tiến trình ghi (hiện "Đang render khung
+  // x/y..." vì ghi video chậm hơn hẳn chụp ảnh, không auto-render lại mỗi lần đổi slider như Image).
+  const [exportVideoUrl, setExportVideoUrl] = useState<string | null>(null);
+  const [exportVideoProgress, setExportVideoProgress] = useState<string | null>(null);
+  // SỬA (phản hồi thật user: render video 900 khung xong không ra video, không rõ lý do — bắt được là do
+  // quá trình ghi 900 khung (≈30s thật) bị gián đoạn giữa chừng (vd dev server rebuild) và code cũ im lặng
+  // quay về trạng thái rỗng, không báo gì) — lưu lỗi cụ thể để hiện cho user thay vì im lặng.
+  const [exportVideoError, setExportVideoError] = useState<string | null>(null);
+  // SỬA (phản hồi thật user: "chưa có nút dừng render" — render 900 khung mất ~30s+ thật, cần dừng giữa
+  // chừng được, không bắt đợi hết) — cờ bằng ref (không phải state) vì vòng lặp render đọc giá trị MỚI
+  // NHẤT mỗi khung hình qua await setTimeout, state cũ từ closure sẽ không thấy lần bấm dừng sau đó.
+  const exportCancelRequestedRef = useRef(false);
+  // SỬA (phản hồi thật user: "khi đang render video chưa xuất hiện trong render preview chỉ thấy khi đã
+  // render xong" — muốn thấy TRỰC TIẾP khung hình đang ghi, không chỉ dòng chữ tiến trình) — mount thẳng
+  // canvas ghi hình (từ beginVideoCapture) vào div này trong lúc render, gỡ ra khi xong/lỗi.
+  const videoPreviewContainerRef = useRef<HTMLDivElement | null>(null);
+  const EXPORT_ASPECTS: { key: string; label: string; ratio: number }[] = [
+    { key: "16:9", label: "16:9", ratio: 16 / 9 },
+    { key: "9:16", label: "9:16", ratio: 9 / 16 },
+    { key: "1:1", label: "1:1", ratio: 1 },
+    { key: "21:9", label: "21:9", ratio: 21 / 9 },
+    { key: "4:3", label: "4:3", ratio: 4 / 3 },
+  ];
+  const EXPORT_RESOLUTIONS: { key: string; label: string; height: number }[] = [
+    { key: "720p", label: "720p", height: 720 },
+    { key: "1080p", label: "1080p", height: 1080 },
+    { key: "1440p", label: "1440p", height: 1440 },
+  ];
+  function getExportSize() {
+    const aspect = EXPORT_ASPECTS.find((a) => a.key === exportAspectKey)?.ratio ?? 16 / 9;
+    const height = EXPORT_RESOLUTIONS.find((r) => r.key === exportResolutionKey)?.height ?? 1080;
+    const width = Math.round((height * aspect) / 2) * 2;
+    return { width, height };
+  }
+  function handleOpenExportModal() {
+    // SỬA (phản hồi thật user: "khi không có camera thì lấy màn hình chính để render... có camera thì
+    // chọn camera nào thì tuỳ chọn") — mặc định dùng camera ĐẦU TIÊN đã đặt nếu có, CHƯA có thì tự fallback
+    // về EXPORT_CURRENT_VIEW_ID (góc nhìn orbit đang xem trong khung 3D chính) — dropdown "Camera" trong
+    // dialog luôn liệt kê "Current view" là lựa chọn đầu tiên (xem JSX), đổi được bất kỳ lúc nào kể cả khi
+    // đã có camera đặt sẵn.
+    setExportCameraId(cameraList[0]?.id ?? EXPORT_CURRENT_VIEW_ID);
+    setExportFrame(Math.round(timelineCurrentS * 30));
+    setExportRangeStart(0);
+    setExportRangeEnd(Math.round(timelineEndS * 30));
+    setExportResultUrl(null);
+    setExportVideoError(null);
+    setExportModalOpen(true);
+  }
+  // SỬA (cùng lý do trên) — ghim mọi nhân vật/path tại ĐÚNG "Current frame" đang chọn trong dialog (KHÔNG
+  // đụng tới playhead ngoài timeline — seekSceneToTime chỉ gọi thẳng xuống stage, không đổi timelineCurrentS)
+  // rồi chụp 1 ảnh THẬT từ camera đã chọn, ở ĐÚNG kích thước Resolution×Aspect ratio hiện tại.
+  function handleRenderExportImage() {
+    if (!exportCameraId) return;
+    setExportRendering(true);
+    try {
+      seekSceneToTime(exportFrame / 30);
+      const { width, height } = getExportSize();
+      const dataUrl = stageRef.current?.renderCameraSnapshot(exportCameraId, width, height) ?? null;
+      setExportResultUrl(dataUrl);
+    } finally {
+      setExportRendering(false);
+    }
+  }
+  function handleDownloadExportImage() {
+    if (!exportResultUrl) return;
+    const a = document.createElement("a");
+    a.href = exportResultUrl;
+    a.download = "3d-builder-render.png";
+    a.click();
+  }
+  // "Send to canvas" (topview.ai) — ảnh vừa render trở thành ảnh đính kèm cho thanh prompt dưới cùng
+  // (scenePromptImageFile, cùng field "Đính kèm ảnh" đã có sẵn), để dùng ngay làm input cho AI dựng cảnh
+  // tiếp theo — đúng tinh thần "gửi ảnh vào canvas để làm tiếp" của bản gốc.
+  async function handleSendExportToCanvas() {
+    if (!exportResultUrl) return;
+    const blob = await (await fetch(exportResultUrl)).blob();
+    setScenePromptImageFile(new File([blob], "3d-builder-render.png", { type: "image/png" }));
+    setExportModalOpen(false);
+  }
+  // SỬA (phản hồi thật user: "có" — làm tiếp phần xuất Video) — ghi THẬT 1 video WebM: dựng renderer riêng
+  // (beginVideoCapture), lấy MediaStream từ canvas.captureStream(fps), MediaRecorder ghi stream đó trong
+  // lúc ta LẦN LƯỢT seekSceneToTime() + renderVideoCaptureFrame() từng khung hình trong [rangeStart,
+  // rangeEnd] — mỗi khung hình nghỉ đúng 1000/fps ms để MediaRecorder bắt kịp nhịp (ghi real-time, không
+  // phải ghép ảnh tĩnh thành video — cách này giữ ĐÚNG chuyển động mượt của Motion/Path tại mọi khung hình
+  // trung gian, không chỉ các khung hình chẵn). "Send to canvas" KHÔNG áp dụng cho video (ô đính kèm prompt
+  // chỉ nhận ảnh) — chỉ còn Download .webm.
+  async function handleRenderExportVideo() {
+    if (!exportCameraId) return;
+    exportCancelRequestedRef.current = false;
+    setExportRendering(true);
+    setExportVideoUrl(null);
+    setExportVideoError(null);
+    let cancelled = false;
+    try {
+      const { width, height } = getExportSize();
+      const fps = 30;
+      const canvas = stageRef.current?.beginVideoCapture(exportCameraId, width, height);
+      if (!canvas) {
+        setExportVideoError("Không khởi tạo được khung hình để ghi video. Thử chọn lại camera rồi bấm Render video lần nữa.");
+        return;
+      }
+      // SỬA (cùng lý do trên) — gắn THẲNG canvas đang ghi vào khung preview để thấy ngay lúc đang render,
+      // không đợi xong mới thấy. Canvas này là renderer.domElement mới tạo trong beginVideoCapture, chưa
+      // gắn ở đâu khác nên gắn thẳng vào đây an toàn, không đụng DOM nào khác.
+      const previewContainer = videoPreviewContainerRef.current;
+      if (previewContainer) {
+        previewContainer.innerHTML = "";
+        canvas.style.maxWidth = "100%";
+        canvas.style.maxHeight = "100%";
+        canvas.style.width = "auto";
+        canvas.style.height = "auto";
+        previewContainer.appendChild(canvas);
+      }
+      const stream = canvas.captureStream(fps);
+      const mimeType =
+        ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((m) => MediaRecorder.isTypeSupported(m)) ?? "video/webm";
+      const recorder = new MediaRecorder(stream, { mimeType });
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunks.push(e.data);
+      };
+      const stopped = new Promise<void>((resolve) => {
+        recorder.onstop = () => resolve();
+      });
+      recorder.start();
+      const total = Math.max(1, exportRangeEnd - exportRangeStart);
+      // SỬA (cùng lý do trên) — nếu stage bị gỡ/khung hình mất giữa chừng (vd HMR rebuild lúc dev, hoặc
+      // user rời trang), dừng vòng lặp NGAY và báo lỗi rõ thay vì tiếp tục gọi vào ref đã chết rồi im lặng
+      // ra video rỗng.
+      for (let frame = exportRangeStart; frame <= exportRangeEnd; frame++) {
+        // SỬA (phản hồi thật user: "chưa có nút dừng render") — bấm nút Dừng chỉ set cờ ref này, vòng
+        // lặp tự thoát sớm ở đầu khung hình TIẾP THEO — không dừng ngay giữa khung đang ghi dở.
+        if (exportCancelRequestedRef.current) {
+          cancelled = true;
+          break;
+        }
+        if (!stageRef.current) {
+          throw new Error("Khung 3D đã bị gỡ khỏi trang giữa lúc đang render (có thể do trang vừa tải lại).");
+        }
+        seekSceneToTime(frame / fps);
+        stageRef.current.renderVideoCaptureFrame(exportCameraId);
+        setExportVideoProgress(`Đang render khung ${frame - exportRangeStart + 1}/${total + 1}...`);
+        await new Promise((r) => setTimeout(r, 1000 / fps));
+      }
+      recorder.stop();
+      await stopped;
+      if (chunks.length === 0) {
+        // Dừng giữa chừng mà chưa ghi được khung nào — quay về trống, không coi là lỗi.
+        if (!cancelled) {
+          throw new Error("Không ghi được dữ liệu video nào (0 khung hình). Thử lại với range ngắn hơn.");
+        }
+      } else {
+        // Dừng giữa chừng NHƯNG đã ghi được vài khung hình — vẫn trả về đoạn video đã ghi tới lúc đó,
+        // hữu ích hơn hẳn việc huỷ bỏ hoàn toàn.
+        setExportVideoUrl(URL.createObjectURL(new Blob(chunks, { type: mimeType })));
+      }
+    } catch (err) {
+      setExportVideoError(err instanceof Error ? err.message : "Render video thất bại, thử lại.");
+    } finally {
+      stageRef.current?.endVideoCapture();
+      if (videoPreviewContainerRef.current) videoPreviewContainerRef.current.innerHTML = "";
+      setExportVideoProgress(null);
+      setExportRendering(false);
+    }
+  }
+  function handleCancelExportVideo() {
+    exportCancelRequestedRef.current = true;
+  }
+  function handleDownloadExportVideo() {
+    if (!exportVideoUrl) return;
+    const a = document.createElement("a");
+    a.href = exportVideoUrl;
+    a.download = "3d-builder-render.webm";
+    a.click();
+  }
+  // SỬA (cùng lý do trên) — tự render lại preview mỗi khi đổi camera/Current frame/Resolution/Aspect ratio
+  // lúc dialog đang mở VÀ đang ở chế độ Image (Video phải bấm nút "Render video" riêng — xem JSX — vì ghi
+  // video tốn vài giây, không hợp để auto-chạy mỗi lần kéo slider như Image).
+  useEffect(() => {
+    if (!exportModalOpen || exportOutputType !== "image" || !exportCameraId) return;
+    handleRenderExportImage();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exportModalOpen, exportOutputType, exportCameraId, exportFrame, exportAspectKey, exportResolutionKey]);
 
   // SỬA (phản hồi thật user: "mình cần có cái này để thu cho các hình character thu lại cho gọn" —
   // ảnh mẫu nút "<" thu gọn panel) — panel trái (danh sách nhân vật/preset) có thể thu lại chỉ còn dải
@@ -536,18 +1282,26 @@ export default function ThreeDBuilderClient() {
   // ảnh và khi nào nhấn chọn nút dựng 3d thì sam mới xuất hiện trên lưới 3d" — trước đây CHỌN ẢNH xong là
   // TỰ ĐỘNG gọi luôn AI dựng khối 3D (depth + SAM ground mask), tốn phí ngay cả khi khách chỉ đang thử
   // ảnh, chưa chắc dùng) — tách hẳn 2 bước: chọn ảnh (uploadBackgroundImageOnly, chỉ tải ảnh lên, KHÔNG
-  // gọi AI) và dựng khối 3D (buildBlockoutForBackground, chỉ chạy khi bấm nút "Dựng 3D" riêng, xem
-  // handleBuildBlockoutClick + 3 nút trong rightPanelBody). uploadAndBlockoutBackground (gộp cả 2 bước)
-  // vẫn giữ nguyên cho handleScenePromptSubmit — luồng đó cần depth/mask NGAY để AI đặt nhân vật, không
-  // decouple được.
+  // gọi AI) và dựng khối 3D (buildBlockoutForBackground, CHỈ chạy khi bấm nút "Dựng 3D" riêng, xem
+  // handleBuildBlockoutClick + 3 nút trong rightPanelBody). SỬA tiếp (phản hồi thật user: "nút Scene +
+  // prompt chỉ cần AI hiểu prompt và dùng mô hình như ảnh 2D, không cần dựng SAM" — trước đây
+  // handleScenePromptSubmit gọi 1 hàm gộp cả upload lẫn dựng khối, giờ bỏ hẳn, chỉ còn
+  // uploadBackgroundImageOnly cho CẢ 2 luồng) — "Dựng 3D" giờ là nút DUY NHẤT gọi SAM-3/depth.
+  // SỬA (phản hồi thật user: "tìm cách cho đính kèm nhanh hơn" — đo log server xác nhận upload chỉ
+  // ~1-2s, không phải chậm bất thường, nhưng bước ĐỌC FILE qua FileReader.readAsDataURL rồi mã hoá
+  // base64 (phình thêm ~33% dung lượng) chỉ để NGAY SAU ĐÓ uploadImageDirect lại atob() GIẢI MÃ về Blob
+  // nhị phân y hệt — vòng vo encode-rồi-decode hoàn toàn thừa, tốn thêm thời gian CPU + mạng không cần
+  // thiết) — đổi sang uploadFileDirect (đã có sẵn, dùng cho upload model .glb admin), nhận thẳng File nhị
+  // phân, bỏ qua hẳn vòng base64 — nhanh hơn, nhất là với ảnh càng lớn thì càng rõ rệt.
+  // SỬA tiếp (phản hồi thật user: "khi tải ảnh lên ảnh đó dung lượng cao sẽ lâu, em giảm dung lượng
+  // xuống" — xem resizeImageFile ở lib/upload-direct.ts) — thu nhỏ/nén ảnh TRÊN TRÌNH DUYỆT trước khi
+  // upload, giảm hẳn số byte phải truyền qua mạng cho ảnh to (ảnh đã nhỏ sẵn thì giữ nguyên).
   async function uploadBackgroundImageOnly(file: File): Promise<string> {
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
+    const resized = await resizeImageFile(file);
+    const publicUrl = await uploadFileDirect(resized, "/api/outfit-swap/upload", "outfit-swap-uploads", {
+      maxBytes: 3 * 1024 * 1024,
+      allowedExt: ["jpg", "jpeg", "png", "webp"],
     });
-    const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
     setBackgroundUrl(publicUrl);
     // Ảnh MỚI (khác hẳn ảnh cũ) chưa chắc đã có khối 3D tương ứng — xoá sạch depth/mask cũ, chờ khách
     // bấm "Dựng 3D" lại cho đúng ảnh này (tránh hiện nhầm khối 3D của ảnh trước). Xoá luôn cache bật/tắt
@@ -582,12 +1336,6 @@ export default function ThreeDBuilderClient() {
     setHorizonY(typeof data.horizonY === "number" ? data.horizonY : 0.5);
   }
 
-  async function uploadAndBlockoutBackground(file: File): Promise<string> {
-    const publicUrl = await uploadBackgroundImageOnly(file);
-    await buildBlockoutForBackground(publicUrl);
-    return publicUrl;
-  }
-
   async function handleBackgroundFile(file: File) {
     if (!user) {
       setBgError("Vui lòng đăng nhập trước");
@@ -600,10 +1348,13 @@ export default function ThreeDBuilderClient() {
     // "Dựng 3D" thật); bật nhầm ở đây khiến overlay "Đang dựng khối 3D..." hiện SAI ngay lúc chỉ mới tải
     // ảnh lên, trong khi chưa hề gọi AI dựng khối gì cả (uploadBackgroundImageOnly chỉ tải ảnh, không
     // build). Chỉ tải ảnh lên là xong, đủ nhanh để không cần overlay loading riêng.
+    setBgUploading(true);
     try {
       await uploadBackgroundImageOnly(file);
     } catch (err) {
       setBgError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    } finally {
+      setBgUploading(false);
     }
   }
 
@@ -666,6 +1417,9 @@ export default function ThreeDBuilderClient() {
     // — gọi thêm setPathPlaybackActive sẽ tạo ra 2 cơ chế chạy song song giành quyền điều khiển
     // group.position mỗi khung hình (đã gặp đúng lỗi này với Motion trước đó, xem SỬA ngay trên).
     if (next) {
+      // Bấm Phát khi playhead ĐANG đứng ở cuối (vừa chạy hết, dừng lại) — tự quay về đầu rồi phát lại,
+      // thay vì đứng yên vô nghĩa (đã ở cuối thì "chạy tiếp" không còn gì để chạy tới nữa).
+      setTimelineCurrentS((prev) => (prev >= timelineEndSRef.current ? 0 : prev));
       timelineLastTsRef.current = performance.now();
       timelinePlaybackIntervalRef.current = setInterval(() => {
         const ts = performance.now();
@@ -673,7 +1427,20 @@ export default function ThreeDBuilderClient() {
         timelineLastTsRef.current = ts;
         setTimelineCurrentS((prev) => {
           const nextS = prev + deltaS;
-          return nextS > timelineEndSRef.current ? 0 : nextS;
+          // SỬA (phản hồi thật user: "khi chạy hết thời gian thì cho dừng lại, muốn chạy tiếp lại bấm
+          // phát" — trước đây tự ĐỘNG quay về 0 chạy lặp lại vô hạn khi chạm End) — dừng hẳn (huỷ interval
+          // + tắt timelinePlaying, y hệt bấm nút ⏸ tay) và giữ nguyên playhead ĐÚNG tại mốc cuối (không
+          // nhảy về 0), để bấm Phát lần sau biết mà TỰ quay về đầu nếu khách muốn (hành vi "Dừng ở cuối"
+          // giống trình phát video thật, không phải loop).
+          if (nextS >= timelineEndSRef.current) {
+            if (timelinePlaybackIntervalRef.current !== null) {
+              clearInterval(timelinePlaybackIntervalRef.current);
+              timelinePlaybackIntervalRef.current = null;
+            }
+            setTimelinePlaying(false);
+            return timelineEndSRef.current;
+          }
+          return nextS;
         });
       }, 1000 / 30);
     } else if (timelinePlaybackIntervalRef.current !== null) {
@@ -685,59 +1452,194 @@ export default function ThreeDBuilderClient() {
   // SỬA (phản hồi thật user, gửi ảnh mẫu tool khác: thanh prompt "Create a 3D scene from an uploaded
   // image" — xác nhận qua AskUserQuestion: AI phân tích ảnh + prompt để TỰ đặt nhân vật/camera theo
   // đúng prompt, xem app/api/story-video/ai-scene-plan/route.ts) — bấm gửi trên thanh dưới cùng:
-  // 1) có ảnh mới đính kèm thì tải lên + dựng khối 3D (dùng lại uploadAndBlockoutBackground ở trên);
-  //    không có ảnh mới thì dùng lại backgroundUrl đang có sẵn (khách chỉ muốn gõ thêm prompt cho ảnh
-  //    đã tải trước đó).
+  // 1) có ảnh mới đính kèm thì CHỈ tải ảnh lên (uploadBackgroundImageOnly) — không tự gọi SAM-3/depth
+  //    (generateLocationBlockout) nữa; không có ảnh mới thì dùng lại backgroundUrl đang có sẵn (khách chỉ
+  //    muốn gõ thêm prompt cho ảnh đã tải trước đó).
+  // SỬA (phản hồi thật user: "khi nào bấm nút Dựng 3D thì mới dựng SAM 3, còn nút Scene + prompt chỉ cần
+  // AI hiểu prompt và dùng mô hình như trong ảnh 2D" — tách bạch rõ 2 việc, trước đây luồng này GỘP cả
+  // dựng khối 3D (tốn tiền SAM-3 + depth) vào chung thao tác gửi prompt, dù mục đích chỉ là đặt mô hình
+  // theo vị trí tham khảo từ ảnh 2D, không cần dựng địa hình gì cả) — đổi hẳn sang uploadBackgroundImageOnly
+  // (chỉ tải ảnh, không gọi AI dựng khối). Việc đặt nhân vật/props vẫn chính xác bình thường: không có
+  // groundCalib thì y2DToDepthResolved tự rơi về công thức xấp xỉ theo horizonY mặc định (xem hàm đó),
+  // đủ dùng cho mục đích "đặt đúng vị trí tương đối theo mô tả", không cần độ chính xác tuyệt đối của
+  // bảng hiệu chuẩn thật — khách muốn độ chính xác cao hơn thì tự bấm riêng nút "Dựng 3D".
   // 2) gọi AI scene-plan với đúng ảnh đó + prompt text.
   // 3) với mỗi nhân vật AI trả về: tìm preset khớp tên loại, thêm vào cảnh ĐÚNG toạ độ AI chọn, rồi gán
   //    động tác (nếu có) — phải ĐỢI 1 nhịp (setTimeout) để LocationPositionStage3D kịp dựng xong
   //    mannequin + tải model (effect "Dựng lại mannequin" chạy sau khi characters state cập nhật, là
   //    bất đồng bộ, gọi setCharacterMotion ngay lập tức sẽ không tìm thấy mixer nào cả).
   // 4) có gợi ý camera thì áp dụng luôn qua handleApplyCamera.
+  // THÊM (phản hồi thật user: "đưa video vào để AI tham khảo tạo đường đi camera giống trong video" —
+  // xác nhận "có") — trích `count` khung hình CÁCH ĐỀU theo thời gian (bỏ hẳn giây đầu/cuối — thường là
+  // khung đen/chuyển cảnh, không đại diện cho nội dung video) ngay trên trình duyệt bằng <video> ẩn +
+  // canvas, không cần tải video lên server nào cả — chỉ dùng tạm cho đúng 1 lượt gọi AI này.
+  // SỬA (phản hồi thật user: "video gốc là bao nhiêu thì làm bấy nhiêu, trừ khi prompt ghi rõ thời lượng"
+  // — mặc định TRƯỚC ĐÂY tổng thời lượng rơi về các hằng số cố định (2.4s/bước...) không liên quan gì tới
+  // độ dài THẬT của video tham khảo) — trả về thêm `durationSeconds` (độ dài thật của video), gửi kèm cho
+  // AI biết để dùng làm tổng thời lượng MẶC ĐỊNH khi prompt không tự nói rõ số giây khác.
+  async function extractVideoFrames(file: File, count = 6): Promise<{ frames: string[]; durationSeconds: number }> {
+    const url = URL.createObjectURL(file);
+    try {
+      const video = document.createElement("video");
+      video.src = url;
+      video.muted = true;
+      video.playsInline = true;
+      await new Promise<void>((resolve, reject) => {
+        video.onloadedmetadata = () => resolve();
+        video.onerror = () => reject(new Error("Không đọc được video"));
+      });
+      const duration = video.duration;
+      if (!isFinite(duration) || duration <= 0) throw new Error("Video không hợp lệ");
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Không khởi tạo được canvas");
+      const frames: string[] = [];
+      let prevFrameData: string | null = null;
+      for (let i = 0; i < count; i++) {
+        const t = ((i + 0.5) / count) * duration; // bỏ hẳn 2 đầu mút, lấy đều ở giữa từng đoạn
+        await new Promise<void>((resolve) => {
+          video.onseeked = () => resolve();
+          video.currentTime = t;
+        });
+        // SỬA (phản hồi thật user: "với video thật có chuyển động [mà kết quả vẫn không có chuyển động
+        // gì]" — lỗi quen thuộc của <video>: sự kiện "seeked" đôi khi bắn ra TRƯỚC KHI khung hình đã tua
+        // tới thật sự được giải mã/vẽ xong — tua nhanh liên tục trong vòng lặp dễ chụp trúng khung hình CŨ
+        // còn sót lại trên màn hình, không phải khung hình MỚI vừa tua tới, khiến nhiều khung trích ra
+        // trùng/gần giống nhau dù đã set currentTime khác nhau đúng cách) — chờ thêm 2 nhịp
+        // requestAnimationFrame SAU "seeked" (kỹ thuật chuẩn để đảm bảo khung hình đã thật sự vẽ lên
+        // <video> trước khi đọc sang canvas) rồi mới chụp.
+        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const frameData = canvas.toDataURL("image/jpeg", 0.7);
+        // Cảnh báo sớm (console, không chặn) nếu 2 khung liên tiếp ra HỆT NHAU byte-for-byte — dấu hiệu rõ
+        // ràng của đúng lỗi "chụp trúng khung cũ" nói trên, giúp xác minh lại nếu còn tái diễn.
+        if (frameData === prevFrameData) console.warn(`[extractVideoFrames] khung hình ${i} giống hệt khung trước — có thể video chưa tua kịp`);
+        prevFrameData = frameData;
+        frames.push(frameData);
+      }
+      return { frames, durationSeconds: duration };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  // THÊM (phản hồi thật user: "tách riêng việc sao chép dáng người từ video để thử nghiệm trước khi tích
+  // hợp" — xác nhận "ok") — chuyển 1 khung hình trích từ video (data URL) thành File thật, để tái dùng
+  // ĐÚNG handlePosePhotoFile đã có sẵn (vốn nhận File, tự đọc lại qua FileReader) mà không cần sửa gì bên
+  // trong hàm đó cả.
+  function dataUrlToFile(dataUrl: string, filename: string): File {
+    const [header, base64] = dataUrl.split(",");
+    const mimeMatch = header.match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new File([bytes], filename, { type: mime });
+  }
   async function handleScenePromptSubmit() {
     if (!user) {
       setScenePromptError("Vui lòng đăng nhập trước");
       return;
     }
-    if (!scenePromptImageFile && !backgroundUrl) {
-      setScenePromptError("Cần tải lên 1 ảnh trước (hoặc đã có ảnh bối cảnh sẵn)");
+    // SỬA (phản hồi thật user, gửi ảnh: "không nhấn nút Tạo được" khi CHỈ đính kèm video, chưa có ảnh bối
+    // cảnh nào — trước đây bắt buộc phải có ảnh mới cho bấm, dù mục đích chỉ là test tham khảo camera từ
+    // video) — nới điều kiện: có video đính kèm cũng đủ để bấm, dùng tạm khung hình ĐẦU TIÊN trích từ video
+    // làm ảnh bối cảnh (xem bên dưới), không bắt buộc phải có ảnh riêng nữa trong trường hợp này.
+    if (!scenePromptImageFile && !backgroundUrl && !cameraRefVideoFile) {
+      setScenePromptError("Cần tải lên 1 ảnh hoặc 1 video trước (hoặc đã có ảnh bối cảnh sẵn)");
       return;
     }
     setScenePromptError(null);
     setScenePromptLoading(true);
     try {
-      const imageUrl = scenePromptImageFile ? await uploadAndBlockoutBackground(scenePromptImageFile) : (backgroundUrl as string);
+      // Có video tham khảo chuyển động camera đính kèm thì trích khung hình TRƯỚC khi gọi AI — lỗi đọc
+      // video (file hỏng/định dạng lạ) không chặn hẳn cả lượt gửi, chỉ bỏ qua phần tham khảo video đó.
+      const videoExtract = cameraRefVideoFile
+        ? await extractVideoFrames(cameraRefVideoFile).catch(() => ({ frames: [] as string[], durationSeconds: 0 }))
+        : { frames: [] as string[], durationSeconds: 0 };
+      const videoFrames = videoExtract.frames;
+      const imageUrl = scenePromptImageFile
+        ? await uploadBackgroundImageOnly(scenePromptImageFile)
+        : backgroundUrl
+          ? (backgroundUrl as string)
+          : videoFrames[0]; // không có ảnh riêng nào — tạm dùng khung hình đầu của chính video làm ảnh bối cảnh
+      if (!imageUrl) throw new Error("Không đọc được ảnh/video — thử lại");
+      // Khung đầu đã dùng làm ảnh bối cảnh (imageUrl) thì không gửi trùng lại trong danh sách tham khảo
+      // chuyển động nữa — chỉ các khung CÒN LẠI mới thật sự là "tham khảo chuyển động" cho AI.
+      const cameraRefFrames = imageUrl === videoFrames[0] ? videoFrames.slice(1) : videoFrames;
 
       const res = await fetch("/api/story-video/ai-scene-plan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageUrl, prompt: scenePromptText, model: scenePromptModel }),
+        body: JSON.stringify({
+          imageUrl,
+          prompt: scenePromptText,
+          model: scenePromptModel,
+          cameraRefFrames,
+          cameraRefVideoDurationSeconds: cameraRefVideoFile ? videoExtract.durationSeconds : undefined,
+        }),
       });
       const plan = await res.json();
       if (!res.ok) throw new Error(plan.error ?? "AI không dựng được cảnh, thử lại");
 
-      const addedUrls: { url: string; motion: string | null }[] = [];
+      // SỬA (phản hồi thật user: "setTimeout(1200) cố định có thể gán động tác trước khi model .glb tải
+      // xong, bị rớt âm thầm" — xem ghi chú đầy đủ ở setCharacterMotionWhenReady) — đổi sang bản "chờ sẵn
+      // sàng" (polling, không giới hạn thời gian cứng) cho từng nhân vật, không còn phụ thuộc đoán mốc
+      // thời gian cố định nữa.
+      // THÊM (phản hồi thật user: "camera orbit quanh cô gái rồi chuyển sang người đàn ông" — AI tham
+      // chiếu nhân vật theo INDEX trong mảng "characters" nó vừa trả về (xem comment VALID_CAMERA_MOVES ở
+      // route), nên phải lưu lại url THẬT theo ĐÚNG thứ tự đặt ở đây để resolve index -> url thật bên
+      // dưới, dùng cho cameraSequence.
+      const placedCharacterUrls: string[] = [];
       for (const spec of plan.characters ?? []) {
         const preset = allCharacterPresets.find((p) => p.label === spec.type) ?? allCharacterPresets[0];
         const url = addCharacterAt(preset, spec.x, spec.y);
-        addedUrls.push({ url, motion: spec.motion ?? null });
+        placedCharacterUrls.push(url);
+        const motion = spec.motion ?? null;
+        if (motion) {
+          stageRef.current?.setCharacterMotionWhenReady(url, motion);
+          setActiveMotionByChar((prev) => ({ ...prev, [url]: motion }));
+          setMotionRangeDefault(url);
+        }
       }
-      if (addedUrls.some((a) => a.motion)) {
-        setTimeout(() => {
-          for (const { url, motion } of addedUrls) {
-            if (!motion) continue;
-            stageRef.current?.setCharacterMotion(url, motion);
-            setActiveMotionByChar((prev) => ({ ...prev, [url]: motion }));
-            setMotionRangeDefault(url);
-          }
-        }, 1200);
+      // THÊM (phản hồi thật user: "bàn ghế cũng có thể lấy trong props" — đồ vật AI đặt vào cảnh dùng
+      // ĐÚNG cơ chế addCharacterAt y hệt nhân vật, vì props/nhân vật sống chung 1 mảng `characters` state
+      // — xem PROP_PRESETS). Preset không khớp tên nào (lẽ ra không xảy ra vì route đã lọc theo VALID_PROPS)
+      // thì bỏ qua, không đặt preset mặc định sai loại.
+      for (const spec of plan.props ?? []) {
+        const preset = PROP_PRESETS.find((p) => p.label === spec.type);
+        if (preset) addCharacterAt(preset, spec.x, spec.y);
       }
       if (plan.camera) {
         const camPreset = CAMERA_PRESETS.find((c) => c.label === plan.camera);
         if (camPreset) handleApplyCamera(camPreset);
       }
+      // THÊM (phản hồi thật user: "camera từ từ tiến vào quanh cô gái quay 1 vòng sau đó chuyển sang người
+      // đàn ông" — chuỗi NHIỀU bước, có orbit quanh nhân vật + cắt cảnh, xem playCameraSequenceWhenReady)
+      // — áp SAU "camera" tĩnh (nếu có) để chuỗi chạy từ đúng góc vừa đặt. Resolve targetCharacterIndex
+      // (AI trả) -> url thật vừa đặt (placedCharacterUrls, đúng thứ tự) — index không hợp lệ (ngoài phạm
+      // vi) thì bỏ targetUrl, playCameraSequence tự bỏ qua đúng bước đó (xem comment ở hàm đó).
+      const cameraSequenceSteps: CameraStepClient[] = (plan.cameraSequence ?? []).map(
+        (s: { type: string; targetCharacterIndex: number | null; durationSeconds: number | null; framing: "full" | "upper" }) => ({
+          type: s.type,
+          targetUrl: s.targetCharacterIndex !== null ? placedCharacterUrls[s.targetCharacterIndex] : undefined,
+          durationSeconds: s.durationSeconds ?? undefined,
+          framing: s.framing,
+        })
+      );
+      if (cameraSequenceSteps.length > 0) {
+        // SỬA (phản hồi thật user: "khi xem lại trong scene thì không có camera" — thử dùng cameraActive
+        // (state báo ngược bất đồng bộ) để quyết định có tự tạo camera mặc định không, nhưng vẫn lệch —
+        // chuyển hẳn việc "đảm bảo có camera" vào BÊN TRONG playCameraSequenceWhenReady, đọc trực tiếp
+        // scene thật thay vì qua state trung gian, xem comment đầy đủ ở hàm đó) — không cần làm gì thêm ở
+        // đây nữa.
+        setLastCameraSequence(cameraSequenceSteps);
+        stageRef.current?.playCameraSequenceWhenReady(cameraSequenceSteps).then((result) => registerCameraSequence(result, cameraSequenceSteps));
+      }
       setScenePromptText("");
       setScenePromptImageFile(null);
+      setCameraRefVideoFile(null);
     } catch (err) {
       setScenePromptError(err instanceof Error ? err.message : "Có lỗi xảy ra");
     } finally {
@@ -799,6 +1701,38 @@ export default function ThreeDBuilderClient() {
     // vật đang chọn — không ảnh hưởng gì khi xoá 1 nhân vật KHÁC (không đang chọn/đang chỉnh).
     if (selectedCharacterUrlRef.current === url) handleCharacterSelect(null);
     setCharacters((prev) => prev.filter((c) => c.url !== url));
+  }
+
+  // THÊM (user hỏi "nhân bản nhân vật gọi là gì" rồi xác nhận "có" làm luôn) — Nhân bản 1 nhân vật/prop
+  // đang có trong cảnh: copy TOÀN BỘ field của PositionedCharacter (màu/tint, model, rotation, elevation,
+  // scale, showLabel, rawScale, groupId — bản sao tự vào CHUNG nhóm gộp với bản gốc nếu có) TRỪ url/name
+  // (phải duy nhất, sinh mới) và x (lệch sang 1 bên như addCharacter() đã làm cho nhân vật thứ 2 trở đi,
+  // để không đè khít lên bản gốc). Dáng/Motion đang áp dụng (activeMotionByChar/motionRangeByChar) cũng
+  // copy theo, vì 2 map này đánh theo url, không nằm trong PositionedCharacter. KHÔNG copy việc đã gán vào
+  // path (targetUrl/secondaryTargetUrls sống trong pathsRef bên LocationPositionStage3D.tsx, không phải
+  // state cha) — tự ý kéo bản sao vào đi chung path gốc dễ gây bất ngờ hơn là hữu ích.
+  function duplicateCharacter(url: string) {
+    const source = characters.find((c) => c.url === url);
+    if (!source) return;
+    const id = nextCharIdRef.current++;
+    const label = source.name.replace(/_\d+$/, "");
+    const newUrl = `3d-builder-dup-${id}`;
+    const step = 0.09;
+    const newX = Math.max(0.05, Math.min(0.95, source.x + step));
+    // SỬA (lỗi thật user phát hiện: nhân bản 1 nhân vật đã tạo dáng bằng ảnh/SAM 3D Body ra T-pose mặc
+    // định, không giữ đúng dáng) — chụp lại dáng BONE THẬT của nhân vật gốc TRƯỚC khi model mới (bind-pose)
+    // kịp load, rồi áp lại bằng applyPoseDataWhenReady — xem ghi chú đầy đủ ở getPoseSnapshot
+    // (LocationPositionStage3D.tsx). Dáng dạng "Motion" (animation clip) vẫn copy như cũ bên dưới, không
+    // đụng gì — 2 cơ chế pose khác nhau, chạy song song không xung đột.
+    const poseSnapshot = stageRef.current?.getPoseSnapshot(url);
+    setCharacters((prev) => [...prev, { ...source, url: newUrl, name: `${label}_${id}`, x: newX }]);
+    if (poseSnapshot) stageRef.current?.applyPoseDataWhenReady(newUrl, poseSnapshot);
+    const motion = activeMotionByChar[url];
+    if (motion) {
+      setActiveMotionByChar((prev) => ({ ...prev, [newUrl]: motion }));
+      const range = motionRangeByChar[url];
+      if (range) setMotionRangeByChar((prev) => ({ ...prev, [newUrl]: range }));
+    }
   }
 
   // SỬA (phản hồi thật user: "làm thêm nút gộp nhân vật... muốn gộp 2 nhân vật lại với nhau" — xác nhận
@@ -863,6 +1797,11 @@ export default function ThreeDBuilderClient() {
 
   function handleCharacterRotate(url: string, rotationY: number) {
     setCharacters((prev) => prev.map((c) => (c.url === url ? { ...c, rotationY } : c)));
+  }
+  // THÊM (tính năng "so sánh 3D với ảnh gốc") — ghi nhớ URL ảnh 2D vừa dùng để tạo dáng, gọi ngay sau mỗi
+  // lần áp dáng từ ảnh (cả 3 luồng: AI LLM/MediaPipe/Click khớp tay) để nút so sánh biết dùng ảnh nào.
+  function setCharacterReferencePhoto(url: string, referencePhotoUrl: string) {
+    setCharacters((prev) => prev.map((c) => (c.url === url ? { ...c, referencePhotoUrl } : c)));
   }
 
   // SỬA (phản hồi thật user, gửi ảnh mẫu "Edit Pose": thêm 2 trục xoay "nằm ngửa" (X) + "nằm nghiêng"
@@ -933,6 +1872,35 @@ export default function ThreeDBuilderClient() {
   // LocationPositionStage3D.tsx (banner "Chọn 1 vật... Huỷ (Esc)" tự hiện trong khung 3D).
   function handlePlaceOnObject(url: string) {
     stageRef.current?.enterPlaceOnObjectPickMode(url);
+  }
+
+  // THÊM (phản hồi thật user: "có cách nào gắn cho nhân vật đeo túi được không" — xác nhận cần vật thể 3D
+  // thật gắn vào xương, "phải xoay theo nhân vật") — gọi stageRef mỗi lần user đổi nhân vật/xương/slider
+  // offset, để thấy hiệu ứng NGAY (không cần bấm nút "Áp dụng" riêng) — propUrl ở đây LUÔN LÀ đồ vật đang
+  // chọn (selectedChar.url, rawScale=true), characterUrl là NGƯỜI được chọn để đeo.
+  function handleAttachPropToCharacter(propUrl: string, characterUrl: string, boneLabel: string, offsetPos: [number, number, number], offsetRotDeg: [number, number, number]) {
+    const ok = stageRef.current?.attachPropToCharacter(propUrl, characterUrl, boneLabel, offsetPos, offsetRotDeg);
+    if (!ok) return;
+    setPropAttachedTargetUrl(characterUrl);
+    setPropAttachBoneLabel(boneLabel);
+    setPropAttachOffsetPos(offsetPos);
+    setPropAttachOffsetRotDeg(offsetRotDeg);
+  }
+  function handleDetachProp(propUrl: string) {
+    const result = stageRef.current?.detachPropFromCharacter(propUrl);
+    setPropAttachedTargetUrl(null);
+    if (!result) return;
+    // Đồng bộ lại state x/y/rotationY của đồ vật theo ĐÚNG vị trí/góc xoay THẾ GIỚI vừa gỡ ra (xem
+    // detachPropFromCharacter — world transform giữ nguyên lúc gỡ) — nếu không, lần "Dựng lại mannequin"
+    // tiếp theo (effect bên LocationPositionStage3D, kích hoạt bởi BẤT KỲ thay đổi nào ở `characters`) sẽ
+    // đặt lại đồ vật về đúng toạ độ preset CŨ lưu trong state, "giật" khỏi vị trí vừa gỡ.
+    setCharacters((prev) =>
+      prev.map((c) =>
+        c.url === propUrl
+          ? { ...c, pathWorldX: result.worldPosition[0], elevationY: result.worldPosition[1], pathWorldZ: result.worldPosition[2], rotationY: result.worldRotationY }
+          : c
+      )
+    );
   }
 
   // SỬA (phản hồi thật user, panel "Cameras") — "Current view" (azimuthDeg=null) không gọi gì cả, giữ
@@ -1130,17 +2098,73 @@ export default function ThreeDBuilderClient() {
     const depth = Math.min(5, Math.max(0, -worldZ));
     return horizonY + (1 - horizonY) * (WORLD_DEPTH_SCALE_APPROX / (WORLD_DEPTH_SCALE_APPROX + depth));
   }
+  // SỬA (phản hồi thật user, video: "đã gộp nhân vật với xe và kéo xe thì nhân vật bị giật lại vị trí ban
+  // đầu") — chiều NGƯỢC của worldZToNormalizedY, cần để tính lại "world Z gần đúng" của MỘT THÀNH VIÊN
+  // KHÁC trong nhóm (không phải nhân vật đang chọn, nên không có selectedTransform chính xác cho người
+  // đó) từ field x/y chuẩn hoá đang lưu — cùng mức xấp xỉ WORLD_DEPTH_SCALE_APPROX như chiều xuôi.
+  function normalizedYToWorldZ(y: number): number {
+    const denom = y - horizonY;
+    if (denom <= 0.0001) return 0;
+    const depth = (WORLD_DEPTH_SCALE_APPROX * (1 - horizonY)) / denom - WORLD_DEPTH_SCALE_APPROX;
+    return -Math.min(5, Math.max(0, depth));
+  }
+  // SỬA (phản hồi thật user, video: "đã gộp nhân vật với xe và kéo xe thì nhân vật bị giật lại vị trí ban
+  // đầu") — root cause: gõ số thẳng vào ô Position (setPositionX/Y/Z) chỉ setCharacters cho ĐÚNG 1 nhân
+  // vật đang chọn (qua handleCharacterMove/handleCharacterElevate) — khác hẳn kéo gizmo trong khung 3D
+  // (LocationPositionStage3D.tsx tự lo lan truyền độ dịch chuyển cho cả nhóm "gộp" nội bộ, xem
+  // objectChange/getGroupMemberIds) — ô Position không hề biết gì về groupId, nên thành viên còn lại
+  // trong nhóm đứng YÊN tại chỗ cũ, nhìn như bị "bỏ lại"/"giật về vị trí ban đầu" so với nhân vật vừa gõ
+  // số dời đi. Tính ĐỘ DỊCH CHUYỂN world (so với worldX/Y/Z CHÍNH XÁC từ selectedTransform — xem ghi chú
+  // worldZToNormalizedY phía trên) rồi CỘNG THÊM đúng độ dịch đó cho mọi thành viên khác cùng groupId
+  // (chỉ xấp xỉ được cho họ, vì không có selectedTransform chính xác của riêng họ — chấp nhận lệch nhẹ,
+  // tự sửa đúng lại ngay khi họ được chọn/dựng lại mannequin kế tiếp, còn hơn đứng yên hẳn tại chỗ).
   function setPositionX(worldX: number) {
     if (!selectedChar) return;
-    handleCharacterMove(selectedChar.url, { x: Math.min(1, Math.max(0, worldX / 5 + 0.5)), y: selectedChar.y });
+    const oldWorldX = selectedTransform?.worldX ?? (selectedChar.x - 0.5) * 5;
+    const deltaX = worldX - oldWorldX;
+    const groupId = selectedChar.groupId;
+    const myUrl = selectedChar.url;
+    setCharacters((prev) =>
+      prev.map((c) => {
+        if (c.url === myUrl) return { ...c, x: Math.min(1, Math.max(0, worldX / 5 + 0.5)) };
+        if (groupId && c.groupId === groupId) {
+          const cOldWorldX = (c.x - 0.5) * 5;
+          return { ...c, x: Math.min(1, Math.max(0, (cOldWorldX + deltaX) / 5 + 0.5)) };
+        }
+        return c;
+      })
+    );
   }
   function setPositionZ(worldZ: number) {
     if (!selectedChar) return;
-    handleCharacterMove(selectedChar.url, { x: selectedChar.x, y: worldZToNormalizedY(worldZ) });
+    const oldWorldZ = selectedTransform?.worldZ ?? normalizedYToWorldZ(selectedChar.y);
+    const deltaZ = worldZ - oldWorldZ;
+    const groupId = selectedChar.groupId;
+    const myUrl = selectedChar.url;
+    setCharacters((prev) =>
+      prev.map((c) => {
+        if (c.url === myUrl) return { ...c, y: worldZToNormalizedY(worldZ) };
+        if (groupId && c.groupId === groupId) {
+          const cOldWorldZ = normalizedYToWorldZ(c.y);
+          return { ...c, y: worldZToNormalizedY(cOldWorldZ + deltaZ) };
+        }
+        return c;
+      })
+    );
   }
   function setPositionY(worldY: number) {
     if (!selectedChar) return;
-    handleCharacterElevate(selectedChar.url, worldY);
+    const oldWorldY = selectedTransform?.worldY ?? (selectedChar.elevationY ?? 0);
+    const deltaY = worldY - oldWorldY;
+    const groupId = selectedChar.groupId;
+    const myUrl = selectedChar.url;
+    setCharacters((prev) =>
+      prev.map((c) => {
+        if (c.url === myUrl) return { ...c, elevationY: worldY };
+        if (groupId && c.groupId === groupId) return { ...c, elevationY: (c.elevationY ?? 0) + deltaY };
+        return c;
+      })
+    );
   }
   function setRotationXDeg(deg: number) {
     if (!selectedChar) return;
@@ -1193,21 +2217,6 @@ export default function ThreeDBuilderClient() {
       setCharacters((prev) => prev.map((c) => (c.url === selectedChar.url ? { ...c, name: renameDraft.trim() } : c)));
     }
     setRenamingChar(false);
-  }
-
-  function handleExport() {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    setExporting(true);
-    try {
-      const dataUrl = canvas.toDataURL("image/png");
-      const a = document.createElement("a");
-      a.href = dataUrl;
-      a.download = "3d-builder-export.png";
-      a.click();
-    } finally {
-      setExporting(false);
-    }
   }
 
   // SỬA (phản hồi thật user: "tạo Props") — tách phần "lưới preset + danh sách đã đặt trong cảnh" thành
@@ -1475,15 +2484,20 @@ export default function ThreeDBuilderClient() {
   // thì gọi lại CHÍNH "Dừng" đã có sẵn (setCharacterMotion(url, null) — đã proven "về dáng đứng mặc định")
   // để dừng hẳn, KHÔNG xoá activeMotionByChar/motionRangeByChar ở cha (chỉ dừng hình ảnh trong khung 3D) —
   // scrub lại vào trong khoảng sẽ tự gọi lại setCharacterMotion(url, clip) để phát lại từ đầu bình thường.
-  useEffect(() => {
+  // SỬA (phản hồi thật user, video mẫu topview.ai: "Render preview" — Current frame cần ghim ĐÚNG dáng/vị
+  // trí mọi nhân vật/path tại 1 mốc giây TUỲ CHỌN (không nhất thiết là timelineCurrentS hiện tại) trước khi
+  // chụp ảnh xuất ra) — tách phần THÂN của effect dưới thành hàm RIÊNG `seekSceneToTime`, dùng chung cho cả
+  // effect (đồng bộ theo playhead khi scrub/Play) LẪN modal Export (ghim tại ĐÚNG "Current frame" người
+  // dùng chọn trong dialog, độc lập hẳn với playhead ngoài timeline) — không viết lặp lại 2 lần.
+  function seekSceneToTime(timeS: number) {
     for (const c of characters) {
       const motionKey = activeMotionByChar[c.url];
       if (!motionKey) continue;
       const range = motionRangeByChar[c.url];
       if (!range) continue;
-      if (timelineCurrentS >= range.start && timelineCurrentS <= range.end) {
+      if (timeS >= range.start && timeS <= range.end) {
         stageRef.current?.setCharacterMotion(c.url, motionKey);
-        stageRef.current?.seekCharacterMotion(c.url, timelineCurrentS - range.start);
+        stageRef.current?.seekCharacterMotion(c.url, timeS - range.start);
       } else {
         stageRef.current?.setCharacterMotion(c.url, null);
       }
@@ -1493,14 +2507,65 @@ export default function ThreeDBuilderClient() {
     // gian trong khoảng [start,end] của pill (seekPathMotion tự quy đổi thời gian -> khoảng cách dọc path);
     // ra khỏi khoảng thì ĐỨNG YÊN tại đầu/cuối path (không có "dáng mặc định" như Motion — path không có
     // khái niệm bind pose, nên seekPathMotion tự kẹp t trong [0,1] chứ không gọi gì thêm để "dừng").
+    // SỬA (lỗi thật phát hiện qua video user gửi: "không đi trên path" — đích PHỤ có hàng "Path" + pill
+    // riêng trên timeline nhưng đứng im, không di chuyển) — root cause: vòng lặp này TRƯỚC ĐÂY chỉ gọi
+    // seekPathMotion cho p.targetUrl (đích CHÍNH), quên hẳn p.secondaryTargetUrls (đích PHỤ) — nên đích
+    // phụ không bao giờ thực sự được ghim vị trí theo playhead, dù stage (seekPathMotion) đã hỗ trợ sẵn cả
+    // 2 loại đích từ lúc làm tính năng "1 path nhiều đích". Giờ gộp CẢ 2 thành 1 danh sách rồi lặp qua
+    // từng người, mỗi người đọc ĐÚNG pathRangeByChar của riêng mình (đã đánh theo characterUrl từ trước).
     for (const p of pathList) {
-      if (!p.targetUrl) continue;
-      const range = pathRangeByChar[p.targetUrl] ?? { start: 0, end: Math.min(8, timelineEndS) };
-      const durationS = range.end - range.start;
-      stageRef.current?.seekPathMotion(p.targetUrl, timelineCurrentS - range.start, durationS);
+      const allTargets = [p.targetUrl, ...p.secondaryTargetUrls].filter((u): u is string => !!u);
+      for (const targetUrl of allTargets) {
+        const range = pathRangeByChar[targetUrl] ?? { start: 0, end: Math.min(8, timelineEndS) };
+        const durationS = range.end - range.start;
+        stageRef.current?.seekPathMotion(targetUrl, timeS - range.start, durationS);
+      }
     }
+    // THÊM (phản hồi thật user: "làm thật chức năng Timeline" — kéo playhead qua dải "Camera move" phải
+    // thấy camera di chuyển đúng quỹ đạo đã chạy) — y hệt cách Motion ghim dáng theo (timeS - range.start),
+    // chỉ khác là setCameraSequenceAtTime tính THUẦN TUÝ (không animation), luôn ra đúng 1 kết quả xác định
+    // cho cùng 1 mốc giây dù scrub qua lại bao nhiêu lần.
+    for (const [cameraId, seq] of Object.entries(cameraSequenceByCam)) {
+      stageRef.current?.setCameraSequenceAtTime(cameraId, seq.startPos, seq.startQuat, seq.steps, timeS - seq.start);
+    }
+    // THÊM (phản hồi thật user: "sao em không làm trên timeline để xem lại" — kéo playhead qua dải "Pose
+    // video" phải thấy nhân vật đổi đúng tư thế tại mốc giây đó) — y hệt cách camera scrub: tính dáng nội
+    // suy tại ĐÚNG mốc giây (timeS - seq.start) rồi áp thẳng, không chạy hoạt ảnh, xác định
+    // (deterministic), scrub qua lại bao nhiêu lần cũng ra đúng 1 kết quả.
+    // SỬA (phản hồi thật user — "không phải", rồi làm rõ: VẪN muốn tự động từ video, không tự vẽ tay —
+    // "nếu em chọn 8 khung hình thì em phải cho 8 khung hình này trải ra trong đoạn AB đó hiện ngay trên
+    // lưới 3D") — khôi phục lại phần tự suy vị trí từ toạ độ hông trong video (đã gỡ nhầm lượt trước do
+    // hiểu sai ý), GIỮ NGUYÊN phần chặn cú nhảy do cắt cảnh (cap biên độ mỗi bước — xem
+    // extractPoseSequenceFromVideoMediaPipe) để 8 điểm trải đều hợp lý dọc AB, không còn văng ra rìa.
+    for (const [charUrl, seq] of Object.entries(poseSequenceByChar)) {
+      stageRef.current?.applyEstimatedPoseWhenReady(charUrl, getPoseAtTime(seq.keyframes, timeS - seq.start));
+      const { dx } = getHipOffsetAtTime(seq.keyframes, timeS - seq.start);
+      // SỬA (user hỏi "làm thế nào để xác định toạ độ nhân vật di chuyển trong video" -> chọn "thử cách
+      // 1") — trục Z (xa/gần) giờ lấy từ ĐỘ SÂU THẬT đo bằng fal-ai/imageutils/depth tại đúng điểm hông
+      // mỗi khung (xem getDepthOffsetAtTime + route ai-pose-depth), KHÔNG còn dùng proxy "vị trí Y trên
+      // khung hình" (dy) nữa — proxy đó bị nhầm lẫn giữa "hông thấp xuống vì cúi người" và "hông thấp
+      // xuống vì tiến gần camera", còn độ sâu đo trực tiếp từ ảnh thì không bị nhầm lẫn đó.
+      // GIẢ ĐỊNH CẦN KIỂM CHỨNG 1 LẦN (giống mọi quy ước trục khác trong file này): ảnh độ sâu
+      // fal-ai/imageutils/depth sáng hơn (giá trị 0..255 cao hơn) = GẦN camera hơn — nếu test thực tế
+      // thấy nhân vật tiến/lùi NGƯỢC chiều video gốc, chỉ cần đảo dấu DEPTH_TO_WORLD bên dưới.
+      const depthDeltaRaw = getDepthOffsetAtTime(seq.keyframes, timeS - seq.start);
+      const DEPTH_TO_WORLD = 5 / 255; // sáng hơn 255 mức xám ~ xê dịch hết cỡ 5 đơn vị world (toàn bộ SPREAD_Z)
+      const POSITION_AMPLIFY = 6; // trục X vẫn dùng proxy 2D (chưa có độ sâu riêng cho X) nên vẫn cần khuếch đại
+      const nextWorldX = Math.max(-2.5, Math.min(2.5, (seq.baseX + dx * POSITION_AMPLIFY - 0.5) * 5));
+      const baseWorldZ = normalizedYToWorldZ(seq.baseY);
+      const nextWorldZ = Math.max(-5, Math.min(0, baseWorldZ + depthDeltaRaw * DEPTH_TO_WORLD));
+      const current = characters.find((c) => c.url === charUrl);
+      const currentWorldX = current?.pathWorldX ?? (current ? (current.x - 0.5) * 5 : nextWorldX);
+      const currentWorldZ = current?.pathWorldZ ?? (current ? normalizedYToWorldZ(current.y) : nextWorldZ);
+      if (current && (Math.abs(currentWorldX - nextWorldX) > 1e-3 || Math.abs(currentWorldZ - nextWorldZ) > 1e-3)) {
+        handleCharacterWorldXZ(charUrl, nextWorldX, nextWorldZ);
+      }
+    }
+  }
+  useEffect(() => {
+    seekSceneToTime(timelineCurrentS);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [timelineCurrentS, motionRangeByChar, activeMotionByChar, characters, pathList, pathRangeByChar]);
+  }, [timelineCurrentS, motionRangeByChar, activeMotionByChar, characters, pathList, pathRangeByChar, cameraSequenceByCam, poseSequenceByChar]);
   // SỬA (phản hồi thật user: "nhấp vào nhân vật, góc trên-trái khung 3D hiện nút Motions, bấm vào đó nó
   // sáng lên, xong bấm lại để hoàn thành thì mờ đi" — nút BẬT/TẮT giờ nổi NGAY trong khung 3D (xem
   // LocationPositionStage3D.tsx, tự quản lý bên trong đó), không còn nút riêng trong panel này nữa — chỉ
@@ -1706,7 +2771,17 @@ export default function ThreeDBuilderClient() {
                 không cần tách riêng 2 loại. object-cover (cũ) CẮT ảnh theo khung h-28 cố định — %x/%y sẽ
                 lệch khỏi đúng vị trí thật trên phần bị cắt mất, nên đổi sang để <img> tự co theo ĐÚNG tỉ
                 lệ thật (chỉ giới hạn max-h-28 trần trên, không ép w-full) để % luôn khớp đúng. */}
-            <div className="relative">
+            {/* SỬA (phản hồi thật user, gửi ảnh chấm đánh dấu vượt ra khỏi ảnh: "nhân vật đứng sát lưới 3D
+                còn trong 2D điểm đánh dấu vượt ra khỏi ảnh" — xác nhận đúng: x,y lưu trong state vẫn hợp
+                lệ trong [0,1], KHÔNG phải lỗi quy đổi toạ độ 3D — lỗi thuần hiển thị ở đây. div bọc
+                "relative" trước đây là block, tự giãn HẾT chiều rộng cột sidebar, trong khi <img> bên
+                trong (object-contain + max-h-28) với ảnh 16:9 trong cột hẹp sẽ co nhỏ theo ĐÚNG tỉ lệ
+                ảnh, hẹp hơn hẳn khung bọc — để lại khoảng trống bên cạnh. Chấm đánh dấu tính % theo kích
+                thước KHUNG BỌC (rộng hơn thật), không theo kích thước ẢNH THẬT đang hiển thị, nên bị đẩy
+                lệch ra ngoài rìa ảnh thật — càng lệch tỉ lệ khung/ảnh càng rõ. Đổi khung bọc sang
+                inline-block để nó tự co khít ĐÚNG kích thước ảnh thật (không còn khoảng trống thừa), % con
+                bên trong giờ luôn khớp đúng điểm trên ảnh thật. */}
+            <div className="relative inline-block">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={backgroundUrl} alt="" className="max-h-28 max-w-full rounded-lg border border-zinc-800 object-contain" />
               {characters.map((c) => (
@@ -1766,7 +2841,7 @@ export default function ThreeDBuilderClient() {
           </div>
         ) : (
           <label className="block cursor-pointer rounded-lg border border-dashed border-zinc-700 px-3 py-2 text-center text-xs text-zinc-400 hover:border-fuchsia-500 hover:text-zinc-200">
-            Chưa có ảnh bối cảnh — bấm để thêm
+            {bgUploading ? "⏳ Đang tải ảnh lên..." : "Chưa có ảnh bối cảnh — bấm để thêm"}
             <input
               type="file"
               accept="image/*"
@@ -1782,13 +2857,42 @@ export default function ThreeDBuilderClient() {
 
       <section className="mb-5">
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Global lighting</h3>
-        <button
-          type="button"
-          onClick={() => setLightModalOpen(true)}
-          className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-left text-xs text-zinc-300 hover:border-fuchsia-500"
-        >
-          {lightSettings && lightSettings.length > 0 ? `${lightSettings.length} nguồn sáng đã chỉnh` : "Mặc định — bấm để chỉnh"}
-        </button>
+        {/* SỬA (phản hồi thật user: "khi nhấn vào nút ánh sáng thì phần thông số ánh sáng sẽ hiển thị
+            bên phải màn hình... nhấn áp dụng thì ẩn đi" — trước đây bấm nút này mở LightSphereModal như
+            1 modal NỔI GIỮA MÀN HÌNH che khung 3D (xem khối render riêng ở cuối file, đã BỎ hẳn). Giờ
+            nhúng THẲNG layout="sidebar" của component NGAY TẠI ĐÂY, trong cột phải sẵn có — ẩn nút này đi
+            khi đang mở (panel thay chỗ nút), hiện lại nút khi bấm ✕/Áp dụng (cả 2 đều gọi onClose). */}
+        {lightModalOpen ? (
+          <LightSphereModal
+            layout="sidebar"
+            initial={lightSettings}
+            // SỬA (phản hồi thật user: "khi chỉnh đèn hiệu ứng bóng phải thể hiện ngay trên 3D... sau đó
+            // nhấn nút áp dụng") — bơm MỖI thay đổi (kéo đèn/đổi màu/độ sáng/lan toả) thẳng vào
+            // previewLightSettings, khung 3D chính áp dụng NGAY (xem prop lightSettings={previewLightSettings
+            // ?? lightSettings} ở <LocationPositionStage3D>) — thấy bóng đổi theo thời gian thực trong
+            // lúc đang kéo, KHÔNG phải đợi bấm Áp dụng mới biết đúng/sai.
+            onPreview={setPreviewLightSettings}
+            onClose={() => {
+              // Đóng KHÔNG áp dụng — huỷ bỏ mọi thay đổi đang xem thử, khung 3D tự quay lại đúng
+              // lightSettings đã lưu trước đó (prop fallback `previewLightSettings ?? lightSettings`).
+              setPreviewLightSettings(null);
+              setLightModalOpen(false);
+            }}
+            onApply={(settings) => {
+              setLightSettings(settings);
+              setPreviewLightSettings(null);
+              setLightModalOpen(false);
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            onClick={() => setLightModalOpen(true)}
+            className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-left text-xs text-zinc-300 hover:border-fuchsia-500"
+          >
+            {lightSettings && lightSettings.length > 0 ? `${lightSettings.length} nguồn sáng đã chỉnh` : "Mặc định — bấm để chỉnh"}
+          </button>
+        )}
       </section>
 
       <section>
@@ -1836,6 +2940,422 @@ export default function ThreeDBuilderClient() {
     const newUrl = addCharacter(preset);
     handleCharacterSelect(newUrl);
     stageRef.current?.applyPoseDataWhenReady(newUrl, bones);
+  }
+  // THÊM (tính năng "tạo dáng từ ảnh") — không có modelUrl gợi ý (ảnh không gắn với 1 model .glb cụ thể
+  // nào, khác hẳn dáng lưu sẵn trong thư viện) nên luôn thêm nhân vật đầu tiên trong danh sách preset
+  // (mặc định "Nam") khi chưa có ai được chọn — cùng tinh thần spawnCharacterAndApplyPose ở trên.
+  async function spawnCharacterAndApplyEstimatedPose(imageUrl: string, angles: EstimatedPose): Promise<string> {
+    const newUrl = await spawnCharacterMatchingGender(imageUrl);
+    stageRef.current?.applyEstimatedPoseWhenReady(newUrl, angles);
+    return newUrl;
+  }
+  async function handlePosePhotoFile(file: File) {
+    setPoseFromPhotoError(null);
+    setPoseFromPhotoLoading(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+      const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
+      const res = await fetch("/api/story-video/ai-pose-estimate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageUrl: publicUrl, model: poseFromPhotoModel }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Không phân tích được dáng trong ảnh");
+      const angles = data as EstimatedPose;
+      const bodyYaw = typeof data.bodyYaw === "number" ? data.bodyYaw : 0;
+      let charUrl: string;
+      if (selectedChar) {
+        charUrl = selectedChar.url;
+        stageRef.current?.applyEstimatedPose(charUrl, angles);
+      } else {
+        charUrl = await spawnCharacterAndApplyEstimatedPose(publicUrl, angles);
+      }
+      // THÊM (phản hồi thật user: "ảnh quay nghiêng nhưng lúc nào dựng cũng chính diện") — xoay TOÀN
+      // THÂN nhân vật khớp hướng camera trong ảnh gốc, không chỉ góc khớp — xem ghi chú đầy đủ ở
+      // bodyYaw/SYSTEM_PROMPT bên route.
+      handleCharacterRotate(charUrl, (bodyYaw * Math.PI) / 180);
+      setCharacterReferencePhoto(charUrl, publicUrl);
+      // SỬA (phản hồi thật user: "áp dáng xong tay trông thẳng dù số liệu đúng" — xem ghi chú đầy đủ ở
+      // focusViewCounteringTwist) — xoay camera về góc luôn nhìn rõ dáng vừa áp, không phụ thuộc
+      // spine.twist ngẫu nhiên của từng ảnh, để khách thấy đúng ngay lần đầu không cần tự xoay.
+      // SỬA LẦN 2 (lỗi thật user phát hiện: bodyYaw lớn (vd -146°) khiến tay trông như giơ ngang dù số
+      // liệu đúng — y hệt lỗi spine.twist cũ nhưng do bodyYaw gây ra) — truyền thêm bodyYaw để camera bù
+      // luôn góc xoay toàn thân, không chỉ riêng spine.twist.
+      stageRef.current?.focusViewCounteringTwist(angles.spine.twist, bodyYaw);
+    } catch (err) {
+      setPoseFromPhotoError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    } finally {
+      setPoseFromPhotoLoading(false);
+    }
+  }
+
+  // THÊM (phản hồi thật user: "1 tấm hình làm sao tạo thành 1 video giống video gốc được" — xác nhận
+  // "có", muốn làm đúng chuyển động liên tục, không chỉ 1 dáng tĩnh) — trích NHIỀU khung hình trải đều
+  // theo thời gian (không chỉ 1 khung đầu như bản test trước), gọi ai-pose-estimate RIÊNG cho từng khung
+  // (độc lập, không nhớ khung trước — mỗi lượt là 1 lần "nhìn ảnh" mới hoàn toàn), rồi NỘI SUY mượt giữa
+  // các dáng liên tiếp theo đúng mốc thời gian thật — tái dùng NGUYÊN công thức góc->xương đã có
+  // (applyEstimatedPose), không đụng gì vào LocationPositionStage3D.tsx: chỉ cần tạo ra 1 EstimatedPose
+  // TRUNG GIAN (nội suy tuyến tính từng số góc độ) rồi gọi applyEstimatedPose y hệt như dùng 1 dáng tĩnh.
+  type PoseKeyframe = { t: number; angles: EstimatedPose; hipScreen?: { x: number; y: number }; depth?: number };
+  function lerp(a: number, b: number, t: number): number {
+    return a + (b - a) * t;
+  }
+  function interpolatePose(a: EstimatedPose, b: EstimatedPose, t: number): EstimatedPose {
+    return {
+      spine: { lean: lerp(a.spine.lean, b.spine.lean, t), bend: lerp(a.spine.bend, b.spine.bend, t), twist: lerp(a.spine.twist, b.spine.twist, t) },
+      neck: { lean: lerp(a.neck.lean, b.neck.lean, t), bend: lerp(a.neck.bend, b.neck.bend, t), twist: lerp(a.neck.twist, b.neck.twist, t) },
+      armLeft: {
+        raise: lerp(a.armLeft.raise, b.armLeft.raise, t),
+        outward: lerp(a.armLeft.outward, b.armLeft.outward, t),
+        elbowBend: lerp(a.armLeft.elbowBend, b.armLeft.elbowBend, t),
+        twist: lerp(a.armLeft.twist, b.armLeft.twist, t),
+      },
+      armRight: {
+        raise: lerp(a.armRight.raise, b.armRight.raise, t),
+        outward: lerp(a.armRight.outward, b.armRight.outward, t),
+        elbowBend: lerp(a.armRight.elbowBend, b.armRight.elbowBend, t),
+        twist: lerp(a.armRight.twist, b.armRight.twist, t),
+      },
+      legLeft: {
+        raise: lerp(a.legLeft.raise, b.legLeft.raise, t),
+        outward: lerp(a.legLeft.outward, b.legLeft.outward, t),
+        kneeBend: lerp(a.legLeft.kneeBend, b.legLeft.kneeBend, t),
+      },
+      legRight: {
+        raise: lerp(a.legRight.raise, b.legRight.raise, t),
+        outward: lerp(a.legRight.outward, b.legRight.outward, t),
+        kneeBend: lerp(a.legRight.kneeBend, b.legRight.kneeBend, t),
+      },
+    };
+  }
+  function getPoseAtTime(keyframes: PoseKeyframe[], timeS: number): EstimatedPose {
+    if (keyframes.length === 1) return keyframes[0].angles;
+    const clamped = Math.max(keyframes[0].t, Math.min(keyframes[keyframes.length - 1].t, timeS));
+    let i = 0;
+    while (i < keyframes.length - 2 && keyframes[i + 1].t < clamped) i++;
+    const kA = keyframes[i];
+    const kB = keyframes[i + 1];
+    const span = kB.t - kA.t || 1;
+    const t = (clamped - kA.t) / span;
+    return interpolatePose(kA.angles, kB.angles, t);
+  }
+  // THÊM (phản hồi thật user: "ví dụ model nhẹ hơn chạy CPU được, hoặc có bản host sẵn như MediaPipe
+  // Pose chạy ngay trên trình duyệt — không cần server riêng" — xác nhận "ok") — THAY cho cách cũ (gọi
+  // AI vision qua OpenRouter đọc dáng từng khung — tốn tiền + chỉ làm nổi vài khung rời rạc do giới hạn
+  // chi phí/tốc độ gọi mạng): chạy MediaPipe PoseLandmarker THẲNG trong trình duyệt (WASM, free, không cần server) —
+  // cho phép trích DÀY bao nhiêu khung tuỳ ý (mặc định mỗi ~0.15s) vì không còn giới hạn bởi chi phí/tốc
+  // độ gọi AI mỗi ảnh nữa, nên nối được chuyển động liên tục đúng cho CẢ các đoạn đầu video (không chỉ
+  // đoạn cuối như lúc chỉ có 8 khung). Góc khớp tính bằng toán vector thật (landmarksToEstimatedPose),
+  // không hỏi AI đoán góc bằng mắt nữa — vẫn 1 lần cần kiểm chứng dấu trục thực tế (xem ghi chú WORLD_UP
+  // trong pose-landmarks-to-angles.ts).
+  async function extractPoseSequenceFromVideoMediaPipe(file: File, frameIntervalSec = 0.15): Promise<PoseKeyframe[]> {
+    const { PoseLandmarker, FilesetResolver } = await import("@mediapipe/tasks-vision");
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm"
+    );
+    const landmarker = await PoseLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
+        delegate: "GPU",
+      },
+      runningMode: "VIDEO",
+      numPoses: 1,
+    });
+    const url = URL.createObjectURL(file);
+    try {
+      const video = document.createElement("video");
+      video.src = url;
+      video.muted = true;
+      video.playsInline = true;
+      await new Promise<void>((resolve, reject) => {
+        video.onloadedmetadata = () => resolve();
+        video.onerror = () => reject(new Error("Không đọc được video"));
+      });
+      const duration = video.duration;
+      if (!isFinite(duration) || duration <= 0) throw new Error("Video không hợp lệ");
+      const frameCount = Math.max(2, Math.round(duration / frameIntervalSec));
+      const keyframes: PoseKeyframe[] = [];
+      // THÊM (phản hồi thật user: "làm thế nào để xác định toạ độ nhân vật di chuyển trong video" ->
+      // chọn "thử cách 1": ước lượng ĐỘ SÂU THẬT từng khung, xem app/api/story-video/ai-pose-depth) —
+      // canvas riêng để chụp lại ẢNH THẬT của từng khung hình (khác hẳn <video> PoseLandmarker đang đọc
+      // trực tiếp), dùng gửi lên route độ sâu — chỉ chụp cho khung nào có hipScreen hợp lệ, đỡ tốn lượt
+      // gọi API cho khung không nhận diện được người.
+      const depthCanvas = document.createElement("canvas");
+      depthCanvas.width = video.videoWidth;
+      depthCanvas.height = video.videoHeight;
+      const depthCtx = depthCanvas.getContext("2d");
+      const frameCaptures: { index: number; dataUrl: string }[] = [];
+      for (let i = 0; i < frameCount; i++) {
+        const t = (i / (frameCount - 1)) * duration;
+        await new Promise<void>((resolve) => {
+          video.onseeked = () => resolve();
+          video.currentTime = t;
+        });
+        // Y hệt lý do đã sửa trong extractVideoFrames: chờ thêm 2 nhịp rAF sau "seeked" để chắc chắn
+        // khung hình đã tua tới THẬT SỰ được vẽ lên <video> trước khi đưa cho PoseLandmarker đọc.
+        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        const result = landmarker.detectForVideo(video, Math.round(t * 1000));
+        const worldLandmarks = result.worldLandmarks?.[0];
+        const screenLandmarks = result.landmarks?.[0];
+        // DEBUG TẠM (lỗi thật user báo lại: tay vẫn giơ cao sau khi đã sửa 2 lỗi toán — cần xem SỐ THẬT
+        // MediaPipe trả về cho khung này, để biết lỗi còn nằm ở công thức hay ở chính MediaPipe ước lượng
+        // sai landmark cho video ngược sáng/silhouette này) — chỉ log khung đầu tiên nhận diện được người,
+        // tránh spam console.
+        if (i === 0 && worldLandmarks) {
+          console.log("[landmark-debug] khung", i, {
+            leftShoulder: worldLandmarks[11],
+            leftElbow: worldLandmarks[13],
+            leftWrist: worldLandmarks[15],
+            leftHip: worldLandmarks[23],
+            rightShoulder: worldLandmarks[12],
+          });
+        }
+        if (worldLandmarks && worldLandmarks.length >= 29) {
+          // hipScreen: toạ độ 2D chuẩn hoá (landmarks thường, KHÁC worldLandmarks) của hông trên khung
+          // hình video gốc — dùng để suy ra vị trí nhân vật DI CHUYỂN theo thời gian (xem getHipOffsetAtTime),
+          // tách biệt hoàn toàn khỏi worldLandmarks (chỉ dùng cho góc khớp, đã bỏ vị trí tuyệt đối).
+          const hipScreen =
+            screenLandmarks && screenLandmarks.length >= 25
+              ? { x: (screenLandmarks[23].x + screenLandmarks[24].x) / 2, y: (screenLandmarks[23].y + screenLandmarks[24].y) / 2 }
+              : undefined;
+          const index = keyframes.length;
+          keyframes.push({ t, angles: landmarksToEstimatedPose(mediaPipeLandmarksToNamedJoints(worldLandmarks)), hipScreen });
+          if (hipScreen && depthCtx) {
+            depthCtx.drawImage(video, 0, 0, depthCanvas.width, depthCanvas.height);
+            frameCaptures.push({ index, dataUrl: depthCanvas.toDataURL("image/jpeg", 0.7) });
+          }
+        }
+      }
+      if (keyframes.length === 0) throw new Error("Không nhận diện được người trong video");
+      // Gọi API độ sâu SONG SONG cho mọi khung đã chụp (xong hẳn việc tua video rồi mới gọi mạng, tránh
+      // chen vào giữa làm chậm/lệch nhịp seek ở trên) — lỗi 1 khung không chặn các khung khác (vẫn có
+      // kết quả, chỉ thiếu depth của riêng khung đó — getDepthOffsetAtTime tự nội suy bỏ qua khung thiếu).
+      await Promise.all(
+        frameCaptures.map(async ({ index, dataUrl }) => {
+          try {
+            const hip = keyframes[index].hipScreen;
+            if (!hip) return;
+            const publicUrl = await uploadImageDirect(dataUrl, "/api/outfit-swap/upload", "outfit-swap-uploads");
+            const res = await fetch("/api/story-video/ai-pose-depth", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ imageUrl: publicUrl, x: hip.x, y: hip.y }),
+            });
+            const data = await res.json();
+            if (res.ok && typeof data.depth === "number") keyframes[index].depth = data.depth;
+          } catch {
+            // Bỏ qua — thiếu depth 1 khung không chặn cả chuỗi, chỉ khung đó không có tín hiệu độ sâu thật.
+          }
+        })
+      );
+      // SỬA (lỗi thật user báo: nhân vật văng ra tận rìa lưới, đứng hình ở biên dù đã kẹp world X/Z) —
+      // root cause THẬT: video tham khảo của anh có 1 lần CẮT CẢNH giữa chừng (đã xác nhận bằng ffmpeg ở
+      // lượt phân tích trước đó trong hội thoại này — ~1.0-1.2s, "chạy trong đồng cỏ" chuyển sang "đứng
+      // cạnh hồ") — lúc cắt cảnh, vị trí hông trên khung hình NHẢY đột ngột do bố cục khung hình đổi hẳn,
+      // KHÔNG PHẢI vì nhân vật thật sự dịch chuyển nhanh như vậy. Mô hình "cộng dồn độ lệch thô" hiểu lầm
+      // cú nhảy này thành 1 bước di chuyển khổng lồ, đẩy nhân vật ra sát rìa và đứng yên luôn ở đó (vì
+      // bước nhảy chiếm gần hết quãng đường, phần còn lại sau đó không đáng kể so với nó nữa). Sửa: giới
+      // hạn (cap) biên độ lệch MỖI BƯỚC theo tốc độ di chuyển người thật tối đa hợp lý rồi mới cộng dồn —
+      // 1 cú nhảy do cắt cảnh sẽ bị cắt bớt gần hết, không còn làm nhân vật văng xa nữa, trong khi chuyển
+      // động thật (đi/chạy bình thường, biên độ nhỏ mỗi khung) không bị ảnh hưởng gì.
+      const MAX_STEP_PER_FRAME = 0.15; // ~15% khung hình mỗi lần trích — đủ cho chạy nhanh, không đủ cho 1 cú nhảy cắt cảnh toàn khung
+      let cumX = 0;
+      let cumY = 0;
+      let prevRaw: { x: number; y: number } | null = null;
+      for (const kf of keyframes) {
+        if (!kf.hipScreen) continue;
+        if (prevRaw) {
+          cumX += Math.max(-MAX_STEP_PER_FRAME, Math.min(MAX_STEP_PER_FRAME, kf.hipScreen.x - prevRaw.x));
+          cumY += Math.max(-MAX_STEP_PER_FRAME, Math.min(MAX_STEP_PER_FRAME, kf.hipScreen.y - prevRaw.y));
+        }
+        prevRaw = kf.hipScreen;
+        kf.hipScreen = { x: cumX, y: cumY };
+      }
+      return keyframes;
+    } finally {
+      URL.revokeObjectURL(url);
+      landmarker.close();
+    }
+  }
+  // THÊM (phản hồi thật user: "có cách nào để mình không phải đánh dấu các khớp thủ công không" — sau khi
+  // vừa làm xong "Cách A" click tay thủ công + độ sâu Fal.ai) — PoseLandmarker đã dùng cho VIDEO ở trên
+  // (extractPoseSequenceFromVideoMediaPipe) CŨNG chạy được trên 1 ẢNH TĨNH (runningMode "IMAGE" + hàm
+  // .detect() thay vì .detectForVideo()) — đây là model thị giác CHUYÊN DÒ KHỚP NGƯỜI (MediaPipe), khác
+  // hẳn việc hỏi 1 LLM tổng quát "nhìn ảnh đoán góc bằng mắt" (đó mới là nguồn gốc lỗi "tay luôn sai" đã
+  // phân tích) — tự dò được landmark + z (độ sâu ước lượng riêng của chính model, không cần Fal.ai/độ dài
+  // xương/giải hệ phương trình gì cả) rồi tái dùng THẲNG landmarksToEstimatedPose (CÙNG hàm pipeline video
+  // đang dùng, đã verify) để ra FULL EstimatedPose (spine/neck/tay/chân cùng lúc, nhất quán 1 nguồn, không
+  // phải trộn AI LLM (spine/chân) + click thủ công (tay) như Cách A) — 100% tự động, không cần click gì.
+  // Độ chính xác tay vẫn PHỤ THUỘC khả năng MediaPipe dò đúng landmark trên ẢNH ĐƠN LẺ (không có nhiều
+  // khung liên tiếp để "trung bình hoá" như video) — có thể vẫn sai với ảnh bị che/góc lạ, lúc đó quay lại
+  // dùng Cách A (click thủ công) làm phương án dự phòng chính xác hơn.
+  async function estimatePoseFromImageMediaPipe(
+    file: File
+  ): Promise<{ pose: EstimatedPose; bodyYaw: number; visibility: { armLeft: number; armRight: number; legLeft: number; legRight: number } } | null> {
+    const { PoseLandmarker, FilesetResolver } = await import("@mediapipe/tasks-vision");
+    const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm");
+    const landmarker = await PoseLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
+        delegate: "GPU",
+      },
+      runningMode: "IMAGE",
+      numPoses: 1,
+    });
+    const url = URL.createObjectURL(file);
+    try {
+      const img = document.createElement("img");
+      img.src = url;
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("Không đọc được ảnh"));
+      });
+      const result = landmarker.detect(img);
+      const worldLandmarks = result.worldLandmarks?.[0];
+      if (!worldLandmarks || worldLandmarks.length < 29) return null;
+      // THÊM (phản hồi thật user: "ảnh quay nghiêng nhưng lúc nào dựng cũng chính diện" — xem
+      // bodyYawFromShoulders) — tính TOÀN THÂN xoay bao nhiêu so với camera, miễn phí (chỉ cần vai trái/
+      // phải đã có sẵn trong worldLandmarks, không cần gọi gì thêm).
+      const bodyYaw = bodyYawFromShoulders(worldLandmarks[11], worldLandmarks[12]);
+      // THÊM (phản hồi thật user: "ảnh có chân/tay che khuất sẽ bị đoán sai, có cách khắc phục không" —
+      // xem computeLimbVisibility) — đọc độ tin cậy MediaPipe tự tính sẵn cho từng chi, để cảnh báo đúng
+      // lúc kết quả không đáng tin, thay vì im lặng áp 1 số đoán mù.
+      const visibility = computeLimbVisibility(worldLandmarks);
+      // SỬA (lỗi thật user phát hiện lặp lại: cùng 1 ảnh/nội dung nhưng độ nén khác (lần cắt từ video,
+      // lần export ảnh riêng) khiến "visibility" của legRight dao động quanh ngưỡng — có lần 0.614 (dưới
+      // ngưỡng), có lần lại ngay trên 0.7, dù ảnh CHẮC CHẮN không hề thấy chân trong cả 2 lần (ảnh cắt
+      // ngang hông) — "visibility" là điểm tin cậy NGỮ NGHĨA của MediaPipe (có thể dao động nhẹ theo
+      // nhiễu ảnh), không đủ CHẮC CHẮN cho case biên này. Thêm kiểm tra HÌNH HỌC đáng tin hơn hẳn, không
+      // phụ thuộc ngưỡng: nếu chính khớp HÔNG đã nằm sát MÉP DƯỚI khung ảnh thật (toạ độ ảnh 0..1, y gần
+      // 1 = gần đáy ảnh) thì chân chắc chắn không thể nằm trong khung hình, bất kể MediaPipe tự tin đoán
+      // gối/mắt cá thế nào — đây là THỰC TẾ hình học của khung ảnh, không phải suy đoán.
+      const screenLandmarks = result.landmarks?.[0];
+      const HIP_NEAR_BOTTOM_EDGE = 0.8;
+      if (screenLandmarks) {
+        if ((screenLandmarks[23]?.y ?? 0) > HIP_NEAR_BOTTOM_EDGE) visibility.legLeft = 0;
+        if ((screenLandmarks[24]?.y ?? 0) > HIP_NEAR_BOTTOM_EDGE) visibility.legRight = 0;
+      }
+      return { pose: landmarksToEstimatedPose(mediaPipeLandmarksToNamedJoints(worldLandmarks)), bodyYaw, visibility };
+    } finally {
+      URL.revokeObjectURL(url);
+      landmarker.close();
+    }
+  }
+  // Chạy LIVE trong khung 3D chính — y hệt cách playCameraSequence chạy bằng requestAnimationFrame, chỉ
+  // khác là gọi applyEstimatedPose (nội suy) mỗi khung hình thay vì set vị trí camera. Dùng bản
+  // "WhenReady" (không phải applyEstimatedPose trần) ở MỌI khung hình, không chỉ khung đầu — nhân vật vừa
+  // spawn (addCharacter) chưa chắc đã tải xong model kịp lúc rAF đầu tiên chạy, đúng race-condition đã
+  // gặp + đã có cơ chế chờ sẵn (xem setCharacterMotionWhenReady) — chi phí gọi lại mỗi khung hình không
+  // đáng kể (chỉ 1 lần tra cứu Map khi đã sẵn sàng rồi).
+  // SỬA (lỗi thật user báo: "chỉ cho ra 1 hình" khi bấm nút ◀ Khung N/8 ▶ — không hề đổi dáng) — root
+  // cause: nhân vật đang có SẴN 1 Motion clip chạy (activeMotionByChar) và Timeline đang "Phát", nên MỖI
+  // lần playhead tick (seekSceneToTime, xem useEffect phụ thuộc timelineCurrentS) lại gọi
+  // setCharacterMotion/seekCharacterMotion đè NGAY lên dáng tĩnh vừa áp — tốc độ tick (~mỗi khung hình)
+  // nhanh hơn nhiều so với mắt người kịp thấy, nên trông như bấm nút không có tác dụng gì. Dừng hẳn
+  // Timeline + xoá Motion đang gán cho ĐÚNG nhân vật đó trước khi áp dáng tĩnh, để không ai ghi đè lại.
+  function freezeCharacterForPoseDebug(characterUrl: string) {
+    setTimelinePlaying(false);
+    setActiveMotionByChar((prev) => ({ ...prev, [characterUrl]: null }));
+  }
+  // THÊM (phản hồi thật user: "nhân vật có cử động chứ không chuyển động" — xác nhận "có", muốn CẢ vị
+  // trí nhân vật cũng di chuyển theo đúng video, không chỉ khớp xương cử động tại chỗ) — hipScreen lưu
+  // toạ độ 2D chuẩn hoá (0..1, gốc trên-trái) của hông nhân vật trên KHUNG HÌNH VIDEO GỐC tại từng
+  // keyframe (lấy từ `landmarks` thường của MediaPipe — khác worldLandmarks, cái đó đã bỏ hẳn vị trí
+  // tuyệt đối). Quy ước x/y của hipScreen trùng KHỚP quy ước có sẵn của ch.x/ch.y ("x: trái(0)->phải(1),
+  // y: xa(0, gần đỉnh ảnh)->gần(1, gần đáy ảnh)" — xem PositionedCharacter.x/y), nên CHỈ cần cộng dồn độ
+  // lệch (hipScreen hiện tại - hipScreen khung đầu) vào đúng x/y nhân vật đang đứng là ra vị trí mới,
+  // tái dùng NGUYÊN callback handleCharacterMove đã có sẵn cho việc kéo nhân vật bằng tay — không cần
+  // sửa gì bên LocationPositionStage3D.tsx. Đây là ước lượng gần đúng (không phải định vị 3D chính xác
+  // như WHAM), không tách riêng được chuyển động "tới/lui" (độ sâu) khỏi chuyển động máy quay thật trong
+  // video gốc — đủ dùng cho "nhân vật có di chuyển trông hợp lý", không phải tái dựng quỹ đạo 100% đúng.
+  function getHipOffsetAtTime(keyframes: PoseKeyframe[], timeS: number): { dx: number; dy: number } {
+    const first = keyframes[0].hipScreen;
+    if (!first) return { dx: 0, dy: 0 };
+    if (keyframes.length === 1) return { dx: 0, dy: 0 };
+    const clamped = Math.max(keyframes[0].t, Math.min(keyframes[keyframes.length - 1].t, timeS));
+    let i = 0;
+    while (i < keyframes.length - 2 && keyframes[i + 1].t < clamped) i++;
+    const kA = keyframes[i];
+    const kB = keyframes[i + 1];
+    const span = kB.t - kA.t || 1;
+    const t = (clamped - kA.t) / span;
+    const hipA = kA.hipScreen ?? first;
+    const hipB = kB.hipScreen ?? first;
+    const hipX = lerp(hipA.x, hipB.x, t);
+    const hipY = lerp(hipA.y, hipB.y, t);
+    return { dx: hipX - first.x, dy: hipY - first.y };
+  }
+  // THÊM (phản hồi thật user: "thử cách 1" — ước lượng ĐỘ SÂU THẬT từng khung thay cho đoán từ vị trí 2D)
+  // — trả về độ lệch độ sâu (đơn vị xám 0..255, THÔ, chưa quy ra world unit) so với khung ĐẦU TIÊN có
+  // depth hợp lệ, nội suy giữa 2 khung lân cận giống hệt getHipOffsetAtTime — bỏ qua (giữ nguyên bằng
+  // giá trị khung trước) những khung thiếu depth (API lỗi/timeout riêng khung đó).
+  function getDepthOffsetAtTime(keyframes: PoseKeyframe[], timeS: number): number {
+    const firstIdx = keyframes.findIndex((k) => typeof k.depth === "number");
+    if (firstIdx === -1) return 0;
+    const first = keyframes[firstIdx].depth!;
+    if (keyframes.length === 1) return 0;
+    const clamped = Math.max(keyframes[0].t, Math.min(keyframes[keyframes.length - 1].t, timeS));
+    let i = 0;
+    while (i < keyframes.length - 2 && keyframes[i + 1].t < clamped) i++;
+    const kA = keyframes[i];
+    const kB = keyframes[i + 1];
+    const span = kB.t - kA.t || 1;
+    const t = (clamped - kA.t) / span;
+    const depthA = kA.depth ?? first;
+    const depthB = kB.depth ?? first;
+    return lerp(depthA, depthB, t) - first;
+  }
+  // THÊM (phản hồi thật user: "sao em không làm trên timeline để xem lại" — xem khai báo
+  // poseSequenceByChar) — ghi lại chuỗi dáng vừa chạy thành 1 "dải" thật trên track Transform của đúng
+  // nhân vật đó, CÙNG CÁCH registerCameraSequence đã làm cho camera (kể cả việc co/giãn ô "End" Timeline
+  // theo đúng độ dài chuỗi + ép các dải Motion/Path khác không tràn ra ngoài).
+  function registerPoseSequence(characterUrl: string, keyframes: PoseKeyframe[]) {
+    if (keyframes.length === 0) return;
+    const start = timelineCurrentS;
+    const end = start + keyframes[keyframes.length - 1].t;
+    // baseX/baseY phải quy về ĐÚNG vị trí THẬT hiện tại của nhân vật — không đọc thẳng ch.x/ch.y vì
+    // field đó có thể ĐANG LỖI THỜI nếu nhân vật từng bị path/pose-sequence trước đó ghi đè qua
+    // pathWorldX/pathWorldZ (world tuyệt đối, không đồng bộ ngược lại x/y) — quy đổi WORLD -> normalized
+    // (round-trip qua đúng công thức normalizedYToWorldZ/worldZToNormalizedY đang dùng cho panel
+    // Position) để base LUÔN khớp vị trí thật, bất kể trước đó nhân vật được đặt bằng cách nào.
+    const baseChar = characters.find((c) => c.url === characterUrl);
+    const baseWorldX = baseChar ? (baseChar.pathWorldX ?? (baseChar.x - 0.5) * 5) : 0;
+    const baseWorldZ = baseChar ? (baseChar.pathWorldZ ?? normalizedYToWorldZ(baseChar.y)) : 0;
+    const baseX = baseWorldX / 5 + 0.5;
+    const baseY = worldZToNormalizedY(baseWorldZ);
+    setPoseSequenceByChar((prev) => ({
+      ...prev,
+      [characterUrl]: { keyframes, start, end, baseX, baseY },
+    }));
+    // SỬA (phản hồi thật user: "xoá chấm đỏ đi" — đã xem xong, không cần hiện nữa) — tắt hẳn việc tự vẽ
+    // 16 chấm đỏ debug vị trí/độ sâu (đã dùng xong để xác nhận giả thuyết "video tracking-shot" phía
+    // trên) — không setPoseDebugPoints nữa, giữ nguyên NO_TEST_POINTS mặc định (ổn định tham chiếu, xem
+    // ghi chú ở khai báo NO_TEST_POINTS để không dính lại lỗi "Maximum update depth exceeded").
+    // Cùng quy ước như registerCameraSequence: thước Timeline tự khớp đúng độ dài chuỗi vừa tạo (có thể
+    // co lại chứ không chỉ nới rộng), tránh để lại giá trị cũ không liên quan.
+    const newTimelineEndS = Math.max(1, Math.ceil(end));
+    setTimelineEndS(newTimelineEndS);
+    setMotionRangeByChar((prev) => {
+      const next = { ...prev };
+      for (const url in next) {
+        if (next[url].end > newTimelineEndS) next[url] = { ...next[url], end: Math.max(next[url].start, newTimelineEndS) };
+      }
+      return next;
+    });
+    setPathRangeByChar((prev) => {
+      const next = { ...prev };
+      for (const url in next) {
+        if (next[url].end > newTimelineEndS) next[url] = { ...next[url], end: Math.max(next[url].start, newTimelineEndS) };
+      }
+      return next;
+    });
   }
 
   const poseLibraryDatabaseBody =
@@ -1949,6 +3469,232 @@ export default function ThreeDBuilderClient() {
     </div>
   );
 
+  // THÊM (tính năng "tạo dáng từ ảnh" — nguồn con thứ 3, bên cạnh "Database"/"Trên máy") — upload 1 ảnh
+  // người đang tạo dáng, AI ước lượng góc khớp rồi áp lên nhân vật đang chọn/tự thêm mới, xem
+  // handlePosePhotoFile.
+  const poseLibraryPhotoBody = (
+    <div className="flex h-40 flex-col items-center justify-center gap-2 text-center text-zinc-500">
+      {/* SỬA (phản hồi thật user: "tách riêng việc sao chép dáng người từ video để thử nghiệm trước khi
+          tích hợp vào đường đi camera" — xác nhận "ok") — chấp nhận CẢ ảnh LẪN video: chọn video thì tự
+          trích khung hình ĐẦU TIÊN (cùng mốc ~8.3% video, né khung đen đầu như extractVideoFrames đã
+          làm cho camera) rồi chạy TIẾP Y HỆT luồng ảnh cũ (handlePosePhotoFile không đổi gì cả) — test
+          độc lập hoàn toàn với tính năng camera, chưa ghép chung vào 1 lượt gọi AI duy nhất. */}
+      <p className="text-xs">Tải lên 1 ảnh hoặc video người đang tạo dáng — AI sẽ ước lượng dáng và áp lên nhân vật đang chọn, hoặc tự thêm nhân vật mới nếu chưa chọn ai.</p>
+      <select
+        value={poseFromPhotoModel}
+        onChange={(e) => setPoseFromPhotoModel(e.target.value)}
+        disabled={poseFromPhotoLoading}
+        className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 disabled:opacity-50"
+      >
+        {POSE_PHOTO_MODELS.map((m) => (
+          <option key={m.value} value={m.value}>
+            {m.label}
+          </option>
+        ))}
+      </select>
+      <button
+        type="button"
+        disabled={poseFromPhotoLoading}
+        onClick={() => posePhotoFileInputRef.current?.click()}
+        className="rounded-lg border-2 border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-fuchsia-500 disabled:opacity-50"
+      >
+        {poseFromPhotoLoading ? "Đang phân tích dáng..." : "Chọn ảnh/video..."}
+      </button>
+      {poseFromPhotoError && <p className="text-xs text-red-400">{poseFromPhotoError}</p>}
+      <div className="mt-1 border-t border-zinc-800 pt-2">
+        <p className="mb-1.5 text-[11px] text-zinc-500">Không muốn click thủ công? Tự động dò khớp (MediaPipe, miễn phí, tức thời):</p>
+        <button
+          type="button"
+          disabled={mediaPipePhotoLoading}
+          onClick={() => mediaPipePhotoFileInputRef.current?.click()}
+          className="rounded-lg border-2 border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-fuchsia-500 disabled:opacity-50"
+        >
+          {mediaPipePhotoLoading ? "Đang dò khớp..." : "Tự động dò khớp..."}
+        </button>
+        {mediaPipePhotoError && <p className="mt-1 text-xs text-red-400">{mediaPipePhotoError}</p>}
+        {mediaPipeLowConfidenceWarning && <p className="mt-1 text-xs text-amber-400">⚠ {mediaPipeLowConfidenceWarning}</p>}
+      </div>
+      <input
+        ref={mediaPipePhotoFileInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) await handleMediaPipePhotoFile(file);
+        }}
+      />
+      <div className="mt-1 border-t border-zinc-800 pt-2">
+        <p className="mb-1.5 text-[11px] text-zinc-500">Thử nghiệm: model human-mesh-recovery chuyên dụng của Meta (tốn phí nhỏ mỗi lần, cần đăng nhập):</p>
+        <button
+          type="button"
+          disabled={sam3dPhotoLoading}
+          onClick={() => sam3dPhotoFileInputRef.current?.click()}
+          className="rounded-lg border-2 border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-fuchsia-500 disabled:opacity-50"
+        >
+          {sam3dPhotoLoading ? "Đang phân tích..." : "Thử SAM 3D Body (Meta, thử nghiệm)"}
+        </button>
+        {sam3dPhotoError && <p className="mt-1 text-xs text-red-400">{sam3dPhotoError}</p>}
+      </div>
+      <input
+        ref={sam3dPhotoFileInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) await handleSam3dPhotoFile(file);
+        }}
+      />
+      <div className="mt-1 border-t border-zinc-800 pt-2">
+        <p className="mb-1.5 text-[11px] text-zinc-500">Tay vẫn sai sau khi tự động dò? Tự click khớp tay chính xác hơn:</p>
+        <button
+          type="button"
+          onClick={() => armClickFileInputRef.current?.click()}
+          className="rounded-lg border-2 border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-fuchsia-500"
+        >
+          Click khớp tay trên ảnh...
+        </button>
+      </div>
+      <input
+        ref={armClickFileInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) await handleArmClickFile(file);
+        }}
+      />
+      {selectedChar?.referencePhotoUrl && (
+        <div className="mt-1 border-t border-zinc-800 pt-2">
+          <p className="mb-1.5 text-[11px] text-zinc-500">Muốn biết dáng 3D có khớp ảnh gốc không? Xoay camera về góc nhìn rõ nhất rồi bấm:</p>
+          <select
+            value={compareModel}
+            onChange={(e) => setCompareModel(e.target.value)}
+            disabled={compareLoading}
+            className="mb-1.5 block rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 disabled:opacity-50"
+          >
+            {POSE_PHOTO_MODELS.map((m) => (
+              <option key={m.value} value={m.value}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={compareLoading}
+            onClick={handleComparePose}
+            className="rounded-lg border-2 border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-fuchsia-500 disabled:opacity-50"
+          >
+            {compareLoading ? "Đang so sánh..." : "So sánh với ảnh gốc"}
+          </button>
+          {compareError && <p className="mt-1 text-xs text-red-400">{compareError}</p>}
+          {compareResult && <p className="mt-2 whitespace-pre-wrap text-xs text-zinc-300">{compareResult}</p>}
+          {compareCorrectedPose && (
+            <div className="mt-2">
+              <button
+                type="button"
+                onClick={handleApplyCorrectedPose}
+                className="rounded-lg border-2 border-fuchsia-600 bg-fuchsia-950/40 px-3 py-1.5 text-xs font-medium text-fuchsia-200 hover:bg-fuchsia-900/50"
+              >
+                Áp dụng sửa đổi
+              </button>
+              {compareApplyError && <p className="mt-1 text-xs text-red-400">{compareApplyError}</p>}
+            </div>
+          )}
+        </div>
+      )}
+      {videoPoseDebug && (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setVideoPoseDebug((prev) => {
+                if (!prev) return prev;
+                const newIndex = Math.max(0, prev.index - 1);
+                // SỬA (lỗi thật user báo lại: "khi bấm vào khung hình chỉ cho ra 1 hình" — LẦN 2) — root
+                // cause mới: sau khi registerPoseSequence ghi nhân vật này vào poseSequenceByChar,
+                // seekSceneToTime (chạy lại mỗi khi activeMotionByChar đổi, xem freezeCharacterForPoseDebug)
+                // tự áp NGAY dáng nội suy tại timelineCurrentS HIỆN TẠI, đè lên dáng tĩnh vừa set tay qua
+                // applyEstimatedPoseWhenReady — y hệt kiểu đè trước đây nhưng đổi nguồn đè. Fix DỨT ĐIỂM:
+                // không tự áp dáng tay nữa, mà dời PLAYHEAD Timeline tới ĐÚNG mốc giây của khung này —
+                // seekSceneToTime sẽ tự tính ra CHÍNH XÁC dáng/vị trí của khung đó (nguồn sự thật DUY NHẤT),
+                // không còn 2 nơi tranh nhau ghi đè.
+                setTimelineCurrentS(prev.start + prev.keyframes[newIndex].t);
+                return { ...prev, index: newIndex };
+              });
+            }}
+            disabled={videoPoseDebug.index === 0}
+            className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 hover:border-fuchsia-500 disabled:opacity-30"
+          >
+            ◀
+          </button>
+          <span className="text-xs text-zinc-400">
+            Khung {videoPoseDebug.index + 1}/{videoPoseDebug.keyframes.length}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setVideoPoseDebug((prev) => {
+                if (!prev) return prev;
+                const newIndex = Math.min(prev.keyframes.length - 1, prev.index + 1);
+                setTimelineCurrentS(prev.start + prev.keyframes[newIndex].t);
+                return { ...prev, index: newIndex };
+              });
+            }}
+            disabled={videoPoseDebug.index === videoPoseDebug.keyframes.length - 1}
+            className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200 hover:border-fuchsia-500 disabled:opacity-30"
+          >
+            ▶
+          </button>
+        </div>
+      )}
+      <input
+        ref={posePhotoFileInputRef}
+        type="file"
+        accept="image/*,video/*"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (!file) return;
+          if (file.type.startsWith("video/")) {
+            // SỬA (phản hồi thật user: "xuất ra timeline" sau khi đã soát qua bản MediaPipe dày khung —
+            // không chỉ xem tĩnh từng khung nữa, mà ghi luôn thành 1 dải "Pose video" thật trên Timeline
+            // của đúng nhân vật đó, scrub/Play qua lại được y hệt camera sequence (registerPoseSequence).
+            // Vẫn giữ nguyên bộ nút "◀ Khung N/8 ▶" (videoPoseDebug) để soát riêng từng khung khi cần.
+            setPoseFromPhotoError(null);
+            setPoseFromPhotoLoading(true);
+            try {
+              const keyframes = await extractPoseSequenceFromVideoMediaPipe(file);
+              if (keyframes.length === 0) throw new Error("Không đọc được dáng nào từ video");
+              const targetUrl = selectedChar ? selectedChar.url : addCharacter(allCharacterPresets[0]);
+              if (!selectedChar) handleCharacterSelect(targetUrl);
+              stageRef.current?.focusViewCounteringTwist(keyframes[0].angles.spine.twist);
+              freezeCharacterForPoseDebug(targetUrl);
+              const start = timelineCurrentS;
+              registerPoseSequence(targetUrl, keyframes);
+              setVideoPoseDebug({ characterUrl: targetUrl, keyframes, index: 0, start });
+              // Dời playhead về ĐÚNG đầu chuỗi (khung 0) — seekSceneToTime tự áp dáng/vị trí tại đó, xem
+              // ghi chú ở nút ◀▶ bên trên cùng lý do.
+              setTimelineCurrentS(start);
+            } catch (err) {
+              setPoseFromPhotoError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+            } finally {
+              setPoseFromPhotoLoading(false);
+            }
+          } else {
+            await handlePosePhotoFile(file);
+          }
+        }}
+      />
+    </div>
+  );
+
   // SỬA (phản hồi thật user: gửi ảnh "Chọn 1 nhân vật trong khung 3D để áp dáng" + "làm chức năng này" +
   // "chọn file trên máy và database" — tab "Thư viện dáng" (sidebar trái, luôn hiện) trước đây BẮT BUỘC
   // phải ra ngoài khung 3D bấm chọn đúng nhân vật trước mới dùng được, trong khi chính tab này không còn
@@ -2009,8 +3755,17 @@ export default function ThreeDBuilderClient() {
         >
           Trên máy
         </button>
+        <button
+          type="button"
+          onClick={() => setPoseSourceTab("photo")}
+          className={`flex-1 rounded-lg border-2 px-2 py-1.5 font-medium ${
+            poseSourceTab === "photo" ? "border-fuchsia-500 bg-fuchsia-500/10 text-zinc-100" : "border-zinc-700 text-zinc-500 hover:text-zinc-300"
+          }`}
+        >
+          Từ ảnh
+        </button>
       </div>
-      {poseSourceTab === "database" ? poseLibraryDatabaseBody : poseLibraryLocalBody}
+      {poseSourceTab === "database" ? poseLibraryDatabaseBody : poseSourceTab === "local" ? poseLibraryLocalBody : poseLibraryPhotoBody}
     </div>
   );
 
@@ -2116,9 +3871,21 @@ export default function ThreeDBuilderClient() {
           </span>
         )}
         {!renamingChar && (
-          <button type="button" onClick={startRenameChar} className="shrink-0 text-zinc-400 hover:text-zinc-100" title="Đổi tên">
-            ✎
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {/* THÊM (user hỏi tên gọi thao tác "copy 1 nhân vật" rồi xác nhận làm luôn) — nút "Nhân bản"
+                đặt cạnh nút Đổi tên, cùng hàng tên nhân vật đang chọn, xem duplicateCharacter(). */}
+            <button
+              type="button"
+              onClick={() => duplicateCharacter(selectedChar.url)}
+              className="text-zinc-400 hover:text-zinc-100"
+              title="Nhân bản"
+            >
+              ⧉
+            </button>
+            <button type="button" onClick={startRenameChar} className="text-zinc-400 hover:text-zinc-100" title="Đổi tên">
+              ✎
+            </button>
+          </div>
         )}
       </div>
 
@@ -2350,6 +4117,108 @@ export default function ThreeDBuilderClient() {
               </button>
             )}
           </div>
+
+          {/* THÊM (phản hồi thật user: "có cách nào gắn cho nhân vật đeo túi được không" + "phải xoay
+              theo nhân vật") — CHỈ hiện cho đồ vật (rawScale=true, vd túi xách) — gắn vào đúng 1 khớp
+              xương của 1 nhân vật NGƯỜI đang có trong cảnh, xoay/di chuyển theo đúng tư thế nhân vật đó.
+              Trước khi gắn: chọn nhân vật + vị trí khớp. Sau khi gắn: hiện slider chỉnh lệch vị trí/góc
+              xoay cục bộ (so với khớp) — xem attachPropToCharacter/LocationPositionStage3D.tsx. */}
+          {selectedChar.rawScale && (
+            <div className="mt-4 space-y-2 border-t border-zinc-800 pt-3">
+              <p className="text-xs font-semibold text-zinc-200">Gắn vào nhân vật</p>
+              {!propAttachedTargetUrl ? (
+                <>
+                  <select
+                    value={propPendingTargetUrl ?? ""}
+                    onChange={(e) => setPropPendingTargetUrl(e.target.value || null)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200"
+                  >
+                    <option value="">— Chọn nhân vật —</option>
+                    {characters
+                      .filter((c) => !c.rawScale)
+                      .map((c) => (
+                        <option key={c.url} value={c.url}>
+                          {c.name}
+                        </option>
+                      ))}
+                  </select>
+                  <select
+                    value={propAttachBoneLabel}
+                    onChange={(e) => setPropAttachBoneLabel(e.target.value)}
+                    className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200"
+                  >
+                    <option value="hips">Hông</option>
+                    <option value="chest">Ngực</option>
+                    <option value="leftShoulder">Vai trái</option>
+                    <option value="rightShoulder">Vai phải</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!propPendingTargetUrl}
+                    onClick={() => {
+                      if (propPendingTargetUrl) {
+                        handleAttachPropToCharacter(selectedChar.url, propPendingTargetUrl, propAttachBoneLabel, propAttachOffsetPos, propAttachOffsetRotDeg);
+                      }
+                    }}
+                    className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500 disabled:opacity-50"
+                  >
+                    Gắn
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p className="text-[11px] text-zinc-500">
+                    Đang đeo trên: {characters.find((c) => c.url === propAttachedTargetUrl)?.name ?? "?"}
+                  </p>
+                  {(["Lệch X", "Lệch Y", "Lệch Z"] as const).map((label, i) => (
+                    <label key={label} className="flex items-center gap-1.5 text-[11px] text-zinc-300">
+                      <span className="w-14 shrink-0">{label}</span>
+                      <input
+                        type="range"
+                        min={-0.5}
+                        max={0.5}
+                        step={0.01}
+                        value={propAttachOffsetPos[i]}
+                        onChange={(e) => {
+                          const next: [number, number, number] = [...propAttachOffsetPos];
+                          next[i] = Number(e.target.value);
+                          setPropAttachOffsetPos(next);
+                          if (propAttachedTargetUrl) handleAttachPropToCharacter(selectedChar.url, propAttachedTargetUrl, propAttachBoneLabel, next, propAttachOffsetRotDeg);
+                        }}
+                        className="w-full flex-1 accent-fuchsia-500"
+                      />
+                    </label>
+                  ))}
+                  {(["Xoay X", "Xoay Y", "Xoay Z"] as const).map((label, i) => (
+                    <label key={label} className="flex items-center gap-1.5 text-[11px] text-zinc-300">
+                      <span className="w-14 shrink-0">{label}</span>
+                      <input
+                        type="range"
+                        min={-180}
+                        max={180}
+                        step={1}
+                        value={propAttachOffsetRotDeg[i]}
+                        onChange={(e) => {
+                          const next: [number, number, number] = [...propAttachOffsetRotDeg];
+                          next[i] = Number(e.target.value);
+                          setPropAttachOffsetRotDeg(next);
+                          if (propAttachedTargetUrl) handleAttachPropToCharacter(selectedChar.url, propAttachedTargetUrl, propAttachBoneLabel, propAttachOffsetPos, next);
+                        }}
+                        className="w-full flex-1 accent-fuchsia-500"
+                      />
+                    </label>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => handleDetachProp(selectedChar.url)}
+                    className="w-full rounded-lg border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-fuchsia-500"
+                  >
+                    Gỡ khỏi nhân vật
+                  </button>
+                </>
+              )}
+            </div>
+          )}
         </>
     </>
   ) : null;
@@ -2367,7 +4236,23 @@ export default function ThreeDBuilderClient() {
     <>
       <div className="mb-4 flex items-center justify-between gap-2">
         <span className="text-sm font-semibold text-zinc-100">{pathList.find((p) => p.id === selectedPathId)?.name ?? "Path"}</span>
-        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-400">Path</span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {/* THÊM (user: "làm nhân bản path và props") — Nhân bản path đang chọn: copy hình dạng, KHÔNG
+              copy đích đã gán (xem duplicatePathById) — bấm xong tự chọn path mới luôn, để thấy ngay kết
+              quả, giống hành vi "chọn path vừa Save" (selectWholePath) đã quen thuộc. */}
+          <button
+            type="button"
+            onClick={() => {
+              const newId = stageRef.current?.duplicatePathById(selectedPathId);
+              if (newId) stageRef.current?.selectPathById(newId);
+            }}
+            className="text-zinc-400 hover:text-zinc-100"
+            title="Nhân bản"
+          >
+            ⧉
+          </button>
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-400">Path</span>
+        </div>
       </div>
 
       {/* SỬA (nhiều path) — list TOÀN BỘ path hiện có, chọn/xoá từng path từ xa (không cần bấm trực tiếp
@@ -2445,6 +4330,51 @@ export default function ThreeDBuilderClient() {
           Select from viewport
         </button>
       </section>
+
+      {/* SỬA (phản hồi thật user: "1 path cho phép gán nhiều đích cùng lúc" — xác nhận qua chat: giữ
+          NGUYÊN "Select target" ở trên làm đích CHÍNH, thêm khối MỚI này để gán thêm nhân vật/camera KHÁC
+          cùng đi dọc path — mỗi người vẫn có hàng "Path" + pill "Path walk" riêng trên timeline, xem
+          hasPath ở IIFE dựng tracks) — cùng kiểu chip bấm-để-bật/tắt đã dùng cho "Gộp nhân vật/camera". */}
+      {selectedPathId &&
+        (() => {
+          const path = pathList.find((p) => p.id === selectedPathId);
+          const candidates = [
+            ...characters.map((c) => ({ id: c.url, name: c.name })),
+            ...cameraList.map((c) => ({ id: c.id, name: c.name })),
+          ].filter((c) => c.id !== path?.targetUrl);
+          return (
+            <section className="mb-5">
+              <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-zinc-500">Thêm người đi cùng path</h3>
+              <p className="mb-1.5 text-[11px] text-zinc-500">Chọn thêm nhân vật/camera khác cũng đi dọc path này (ngoài đích chính).</p>
+              {candidates.length === 0 ? (
+                <p className="text-xs text-zinc-600">Cần thêm ít nhất 1 nhân vật/camera khác trong cảnh.</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {candidates.map((c) => {
+                    const active = !!path?.secondaryTargetUrls.includes(c.id);
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() =>
+                          active
+                            ? stageRef.current?.removePathSecondaryTarget(selectedPathId, c.id)
+                            : stageRef.current?.addPathSecondaryTarget(selectedPathId, c.id)
+                        }
+                        className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                          active ? "bg-fuchsia-500 text-white" : "border border-zinc-600 text-zinc-300 hover:border-fuchsia-500"
+                        }`}
+                      >
+                        {active ? "✓ " : ""}
+                        {c.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          );
+        })()}
 
       {/* SỬA (phản hồi thật user, gửi ảnh mẫu panel "Path 1 / Transform" kiểu topview.ai — "làm thông số
           của path") — Position = centroid hiện tại (gõ số = dời cả path theo delta); Rotation/Scale = lũy
@@ -2799,11 +4729,11 @@ export default function ThreeDBuilderClient() {
         <div className="flex-1" />
         <button
           type="button"
-          onClick={handleExport}
+          onClick={handleOpenExportModal}
           disabled={!backgroundUrl && characters.length === 0}
           className="pointer-events-auto rounded-lg border-2 border-fuchsia-500 bg-fuchsia-500/20 px-4 py-1.5 text-sm font-semibold text-white backdrop-blur hover:bg-fuchsia-500/30 disabled:cursor-not-allowed disabled:opacity-40"
         >
-          {exporting ? "Đang xuất..." : "⬇ Export"}
+          ⬇ Export
         </button>
       </header>
 
@@ -2865,6 +4795,7 @@ export default function ThreeDBuilderClient() {
             depthImageUrl={depthImageUrl}
             groundMaskUrl={groundMaskUrl}
             horizonY={horizonY}
+            lightSettings={previewLightSettings ?? lightSettings}
             characterHeightUnits={1.0}
             onCharacterMove={handleCharacterMove}
             onCharacterWorldXZ={handleCharacterWorldXZ}
@@ -2879,9 +4810,6 @@ export default function ThreeDBuilderClient() {
             onCharacterSelect={handleCharacterSelect}
             onCharacterDeleteRequest={removeCharacter}
             onCharacterTransform={handleCharacterTransform}
-            onCanvasReady={(canvas) => {
-              canvasRef.current = canvas;
-            }}
             cameraPreviewMountEl={cameraPreviewEl}
             onCamerasChanged={(count) => setCameraActive(count > 0)}
             onCamerasListChanged={handleCamerasListChanged}
@@ -3000,11 +4928,21 @@ export default function ThreeDBuilderClient() {
                         bên phải đang dùng) — không viết thêm luồng upload mới, tránh 2 nơi lưu lệch nhau.
                         Viền tô fuchsia khi ĐÃ có ảnh bối cảnh (backgroundUrl), giống quy ước nút "Đính kèm
                         ảnh" bên cạnh. */}
+                    {/* SỬA (phản hồi thật user: "nút + và nút Scene cùng 1 công dụng rồi" — xác nhận đúng,
+                        gộp hẳn 2 nút ảnh (Scene + "+" đính kèm tham chiếu) làm 1 — lý do: handleScenePromptSubmit
+                        vốn đã tự lấy chính ảnh "+" làm luôn ảnh bối cảnh khi bấm "Tạo" (qua
+                        uploadAndBlockoutBackground), nên giữ 2 nút riêng là thừa, dễ gây hiểu lầm "2 ảnh khác
+                        nhau". Giờ chỉ còn 1 nút: chọn ảnh là HIỂN THỊ NGAY làm nền (gọi thẳng
+                        handleBackgroundFile, giống nút Scene cũ, xem trực quan ngay không cần chờ) — ĐỒNG THỜI
+                        lưu vào scenePromptImageFile để nếu sau đó viết prompt + bấm "Tạo" thì AI dùng chính ảnh
+                        này dàn cảnh (giữ nguyên nhánh if trong handleScenePromptSubmit, không cần sửa). Không
+                        viết prompt/không bấm Tạo thì ảnh vẫn ở lại làm nền bình thường — không mất chức năng
+                        nào so với 2 nút cũ. */}
                     <label
                       className={`flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-zinc-700 hover:bg-zinc-600 ${
                         backgroundUrl ? "ring-2 ring-fuchsia-500" : ""
                       }`}
-                      title="Scene"
+                      title={scenePromptImageFile ? scenePromptImageFile.name : "Đính kèm ảnh — vừa làm nền, vừa dùng cho AI dàn cảnh nếu viết prompt"}
                     >
                       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" className="text-zinc-200">
                         <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -3017,7 +4955,36 @@ export default function ThreeDBuilderClient() {
                         className="hidden"
                         onChange={(e) => {
                           const file = e.target.files?.[0];
-                          if (file) handleBackgroundFile(file);
+                          if (!file) return;
+                          handleBackgroundFile(file);
+                          setScenePromptImageFile(file);
+                          setScenePromptError(null);
+                        }}
+                      />
+                    </label>
+                    {/* THÊM (phản hồi thật user: "đưa 1 đoạn video vào để AI tham khảo tạo đường đi của
+                        camera giống trong video" — xác nhận "có") — nút riêng, KHÔNG làm nền (khác hẳn nút
+                        ảnh bên trái) — chỉ để AI tham khảo kiểu chuyển động camera, xem extractVideoFrames +
+                        handleScenePromptSubmit. */}
+                    <label
+                      className={`flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-zinc-700 hover:bg-zinc-600 ${
+                        cameraRefVideoFile ? "ring-2 ring-fuchsia-500" : ""
+                      }`}
+                      title={cameraRefVideoFile ? `Video tham khảo camera: ${cameraRefVideoFile.name}` : "Đính kèm video — AI tham khảo kiểu chuyển động camera trong video này"}
+                    >
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" className="text-zinc-200">
+                        <rect x="2" y="5" width="15" height="14" rx="2" />
+                        <path d="M17 9l5-3v12l-5-3" />
+                      </svg>
+                      <input
+                        type="file"
+                        accept="video/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          setCameraRefVideoFile(file);
+                          setScenePromptError(null);
                         }}
                       />
                     </label>
@@ -3093,34 +5060,29 @@ export default function ThreeDBuilderClient() {
                         )}
                       </svg>
                     </button>
-                    <span className="flex items-center gap-1.5 rounded-full px-3 py-0.5 text-base text-zinc-400" title="Chưa có — để dành cho sau">
-                      <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0">
-                        <circle cx="12" cy="12" r="9" fill="none" stroke="#22d3ee" strokeWidth="1.5" />
-                        <path d="M12 3a9 9 0 0 1 9 9h-9z" fill="#22d3ee" />
-                      </svg>
-                      màu sắc
-                    </span>
-
-                    <label
-                      className={`flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-zinc-700 text-base text-zinc-200 hover:bg-zinc-600 ${
-                        scenePromptImageFile ? "ring-2 ring-fuchsia-500" : ""
-                      }`}
-                      title={scenePromptImageFile ? scenePromptImageFile.name : "Đính kèm ảnh"}
+                    {/* SỬA (phản hồi thật user, ảnh khoanh đỏ chip "màu sắc": "xóa màu sắc đi thay vào đó
+                        nút ánh sáng" — chip "màu sắc" trước đây CHỈ LÀ TĨNH (title "Chưa có — để dành cho
+                        sau", không bấm được) — đổi hẳn thành nút CÓ chức năng thật: mở ĐÚNG modal "Global
+                        lighting" đã có sẵn ở panel phải (xem section Global lighting, setLightModalOpen),
+                        không viết thêm luồng chỉnh sáng mới — chỉ thêm 1 lối tắt mở nhanh từ thanh prompt,
+                        đỡ phải cuộn sang panel phải mỗi lần muốn chỉnh đèn. */}
+                    <button
+                      type="button"
+                      onClick={() => setLightModalOpen(true)}
+                      title={lightSettings && lightSettings.length > 0 ? `${lightSettings.length} nguồn sáng đã chỉnh` : "Ánh sáng — mặc định, bấm để chỉnh"}
+                      className="flex items-center gap-1.5 rounded-full px-3 py-0.5 text-base text-zinc-300 hover:bg-zinc-800"
                     >
-                      +
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) {
-                            setScenePromptImageFile(file);
-                            setScenePromptError(null);
-                          }
-                        }}
-                      />
-                    </label>
+                      <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0">
+                        <circle cx="12" cy="12" r="5" fill="none" stroke="#fbbf24" strokeWidth="1.5" />
+                        <path
+                          d="M12 1v3M12 20v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"
+                          stroke="#fbbf24"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                      ánh sáng
+                    </button>
 
                     <div className="flex items-center gap-2 rounded-full border border-zinc-600 p-1">
                       <select
@@ -3258,7 +5220,20 @@ export default function ThreeDBuilderClient() {
                             name: string;
                             rows: { label: string; keyframeAt?: number; motionLabel?: string; motionStart?: number; motionEnd?: number; resizeCharUrl?: string }[];
                           }[] = [
-                              ...cameraList.map((cam) => ({ id: cam.id, name: cam.name, rows: [{ label: "Transform", keyframeAt: 4 }] })),
+                              // SỬA (phản hồi thật user: "làm thật chức năng Timeline" — track Transform
+                              // của camera trước đây LUÔN vẽ cứng 1 keyframe ở giây 4, không phản ánh gì
+                              // thật) — camera CÓ chuỗi đã ghi lại (cameraSequenceByCam, xem
+                              // registerCameraSequence) thì hiện 1 dải "Camera move" thật đúng
+                              // [start,end], giống hệt cách track Motion hiện dải "Ngồi"; chưa có chuỗi
+                              // nào thì để track rỗng (không vẽ keyframe giả nữa).
+                              ...cameraList.map((cam) => {
+                                const seq = cameraSequenceByCam[cam.id];
+                                return {
+                                  id: cam.id,
+                                  name: cam.name,
+                                  rows: seq ? [{ label: "Transform", motionLabel: "Camera move", motionStart: seq.start, motionEnd: seq.end }] : [{ label: "Transform" }],
+                                };
+                              }),
                               ...characters.map((c) => {
                                 const motionKey = activeMotionByChar[c.url] ?? null;
                                 const motionLabel = motionKey ? MOTION_LABELS[motionKey] ?? motionKey : undefined;
@@ -3273,7 +5248,11 @@ export default function ThreeDBuilderClient() {
                                 // lên từ setPathTarget) — dùng ĐÚNG dữ liệu thật (có path hay không), chỉ vị
                                 // trí/độ dài pill "Path walk" là minh hoạ tĩnh (chưa có tiến trình đi dọc
                                 // path thật theo thời gian timeline để vẽ chính xác).
-                                const hasPath = pathList.some((p) => p.targetUrl === c.url);
+                                // SỬA (phản hồi thật user: "1 path cho phép gán nhiều đích cùng lúc") — hasPath
+                                // giờ cũng TRUE nếu nhân vật này là đích PHỤ (secondaryTargetUrls) của 1 path
+                                // nào đó, không chỉ đích chính — mỗi đích (chính lẫn phụ) vẫn có hàng "Path" +
+                                // pill "Path walk" RIÊNG (pathRangeByChar đã đánh theo characterUrl từ trước).
+                                const hasPath = pathList.some((p) => p.targetUrl === c.url || p.secondaryTargetUrls.includes(c.url));
                                 // SỬA (phản hồi thật user, gửi ảnh: "path walk chưa điều chỉnh được") — bỏ
                                 // hẳn motionStart/motionEnd TĨNH (0,8) — giờ đọc thật từ pathRangeByChar
                                 // (mặc định {0, min(8,TOTAL_S)} y hệt Motion) + resizeCharUrl để pill
@@ -3289,7 +5268,17 @@ export default function ThreeDBuilderClient() {
                                     resizeCharUrl: c.url,
                                   });
                                 }
-                                rows.push({ label: "Transform", keyframeAt: 6 });
+                                // SỬA (phản hồi thật user: "sao em không làm trên timeline để xem lại" —
+                                // track Transform của nhân vật trước đây LUÔN vẽ cứng 1 keyframe giả ở
+                                // giây 6 — nhân vật CÓ chuỗi dáng từ video đã ghi lại (poseSequenceByChar,
+                                // xem registerPoseSequence) thì hiện 1 dải "Pose video" thật đúng
+                                // [start,end], giống hệt cách track Camera hiện dải "Camera move".
+                                const poseSeq = poseSequenceByChar[c.url];
+                                rows.push(
+                                  poseSeq
+                                    ? { label: "Transform", motionLabel: "Pose video", motionStart: poseSeq.start, motionEnd: poseSeq.end }
+                                    : { label: "Transform" }
+                                );
                                 return { id: c.url, name: c.name, rows };
                               }),
                             ];
@@ -3433,15 +5422,22 @@ export default function ThreeDBuilderClient() {
                       <textarea
                         value={scenePromptText}
                         onChange={(e) => setScenePromptText(e.target.value)}
-                        rows={1}
+                        // SỬA (phản hồi thật user, gửi ảnh: "ô viết prompt chỉ hiện 1 dòng mặc dù bên dưới
+                        // vẫn còn trống nhiều, khó kiểm tra lại prompt" — rows=1 ép ô chỉ cao đúng 1 dòng,
+                        // prompt dài (nhiều câu, nhiều giai đoạn camera) bị cuộn ẩn mất, không xem lại được
+                        // toàn bộ — tăng lên 5 dòng, khớp đúng khoảng trống đã có sẵn trong khung prompt,
+                        // cho phép cuộn dọc nếu còn dài hơn nữa (overflow-y-auto) thay vì bị cắt cứng.
+                        rows={5}
+                        className="w-full resize-none overflow-y-auto bg-transparent text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
                         placeholder={
                           scenePromptImageFile
-                            ? `Đã đính kèm "${scenePromptImageFile.name}"...`
+                            ? bgUploading
+                              ? `Đang tải "${scenePromptImageFile.name}" lên...`
+                              : `Đã đính kèm "${scenePromptImageFile.name}"...`
                             : backgroundUrl
                               ? "Mô tả cảnh muốn AI tự thêm nhân vật..."
                               : "Đính kèm ảnh rồi mô tả cảnh muốn AI tự dựng..."
                         }
-                        className="w-full resize-none bg-transparent text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
                       />
                     ))}
                 </div>
@@ -3477,10 +5473,28 @@ export default function ThreeDBuilderClient() {
                       </button>
                     </div>
 
+                    {/* THÊM (phản hồi thật user: "...không xem lại được" — chuỗi camera (tiến vào/orbit/
+                        cut-to) AI vừa dựng xong trước đây mất luôn, không gọi lại được — nút này chỉ hiện
+                        khi đã có 1 chuỗi vừa chạy, bấm lại chạy ĐÚNG y hệt, không cần gõ lại prompt/tốn
+                        thêm tiền AI). */}
+                    {lastCameraSequence.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          stageRef.current
+                            ?.playCameraSequenceWhenReady(lastCameraSequence)
+                            .then((result) => registerCameraSequence(result, lastCameraSequence))
+                        }
+                        title="Xem lại đúng chuyển động camera vừa chạy"
+                        className="rounded-xl border border-zinc-700 px-3 py-1.5 text-sm font-medium text-zinc-300 hover:border-fuchsia-500 hover:text-zinc-100"
+                      >
+                        ▶ Xem lại
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleScenePromptSubmit}
-                      disabled={scenePromptLoading || (!scenePromptImageFile && !backgroundUrl)}
+                      disabled={scenePromptLoading || (!scenePromptImageFile && !backgroundUrl && !cameraRefVideoFile)}
                       style={{ boxShadow: "0 0 32px -3px rgba(217,70,239,0.8)" }}
                       className="rounded-2xl border-2 border-fuchsia-500 bg-fuchsia-500/20 py-1.5 text-base font-semibold text-white hover:bg-fuchsia-500/30 disabled:cursor-not-allowed disabled:opacity-60"
                     >
@@ -3566,17 +5580,6 @@ export default function ThreeDBuilderClient() {
         </div>
       )}
 
-      {lightModalOpen && (
-        <LightSphereModal
-          initial={lightSettings}
-          onClose={() => setLightModalOpen(false)}
-          onApply={(settings) => {
-            setLightSettings(settings);
-            setLightModalOpen(false);
-          }}
-        />
-      )}
-
       {/* SỬA (phản hồi thật user: "làm thêm nút 1 chọn vị trí... xác nhận qua AskUserQuestion: mở khung
           xem trước giống hệt modal bên Video từ ý tưởng" — modal đó bên kia nhúng RIÊNG 1 bản 3D vì trang
           đó không có khung 3D thường trực; 3D Builder LUÔN có sẵn khung 3D thật ở giữa trang rồi, nên
@@ -3597,6 +5600,321 @@ export default function ThreeDBuilderClient() {
             <p className="mt-2 text-center text-xs text-zinc-400">
               Khung 3D chính giữa trang đã dựng theo đúng ảnh này — đóng lại để xem/chỉnh tiếp bên đó.
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* THÊM (tính năng "click điểm khớp tay trên ảnh 2D + độ sâu" — xem ghi chú đầy đủ ở ARM_CLICK_STEPS)
+          — modal hiện ảnh gốc, hướng dẫn click tuần tự 6 điểm, có đánh dấu chấm tròn + nhãn tại mỗi điểm đã
+          click, nút "Hoàn tác" sửa điểm click sai mà không cần click lại từ đầu. */}
+      {armClickModal && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/70 p-6">
+          <div className="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
+              <h2 className="text-sm font-semibold text-zinc-100">Click khớp tay trên ảnh</h2>
+              <button
+                type="button"
+                onClick={() => setArmClickModal(null)}
+                title="Đóng"
+                className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="overflow-y-auto p-5">
+              <p className="mb-3 text-xs text-zinc-400">
+                {armClickModal.step < ARM_CLICK_STEPS.length
+                  ? `Bấm ${armClickModal.step + 1}/6: ${ARM_CLICK_STEPS[armClickModal.step].label}`
+                  : "Đã đủ 6 điểm — kiểm tra lại rồi bấm Tính toán & áp dụng."}
+              </p>
+              <div className="relative inline-block">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={armClickModal.imageUrl}
+                  alt=""
+                  onClick={handleArmClickImageClick}
+                  className="max-h-[60vh] max-w-full cursor-crosshair rounded-lg border border-zinc-700"
+                />
+                {ARM_CLICK_STEPS.map(
+                  (s, i) =>
+                    armClickModal.points[s.key] && (
+                      <div
+                        key={s.key}
+                        className="pointer-events-none absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center"
+                        style={{ left: `${armClickModal.points[s.key]!.x * 100}%`, top: `${armClickModal.points[s.key]!.y * 100}%` }}
+                      >
+                        <div className="h-3 w-3 rounded-full border-2 border-fuchsia-400 bg-fuchsia-500/70" />
+                        <span className="mt-0.5 rounded bg-black/70 px-1 text-[9px] text-white">{i + 1}</span>
+                      </div>
+                    )
+                )}
+              </div>
+              <div className="mt-3 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleArmClickUndo}
+                  disabled={armClickModal.step === 0 || armClickLoading}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:border-fuchsia-500 disabled:opacity-40"
+                >
+                  ↩ Hoàn tác điểm cuối
+                </button>
+                {armClickModal.step >= ARM_CLICK_STEPS.length && (
+                  <button
+                    type="button"
+                    onClick={handleArmClickSubmit}
+                    disabled={armClickLoading}
+                    className="rounded-lg bg-fuchsia-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-fuchsia-500 disabled:opacity-50"
+                  >
+                    {armClickLoading ? "Đang tính toán..." : "Tính toán & áp dụng"}
+                  </button>
+                )}
+              </div>
+              {armClickError && <p className="mt-2 text-xs text-red-400">{armClickError}</p>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SỬA (phản hồi thật user, video mẫu topview.ai: dialog "Render preview" — Output type Image/Video,
+          Camera, Current frame/Frame range, Resolution, Aspect ratio, Cancel/Download/"Send to canvas") —
+          bấm nút "⬇ Export" ở header mở dialog này thay vì xuất ảnh ngay như trước (xem
+          handleOpenExportModal). Video CHƯA xuất thật được (cần ghi hình nhiều khung hình liên tục — việc
+          lớn hơn hẳn, để sau nếu cần) — vẫn hiện đủ UI Output type/Frame range cho khớp bản mẫu, nhưng nút
+          Download/"Send to canvas" disable + có dòng chú thích khi đang ở chế độ Video. */}
+      {exportModalOpen && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/70 p-6" onClick={() => setExportModalOpen(false)}>
+          <div
+            className="flex max-h-full w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
+              <h2 className="text-sm font-semibold text-zinc-100">Render preview</h2>
+              <button type="button" onClick={() => setExportModalOpen(false)} className="text-zinc-400 hover:text-white">
+                ✕
+              </button>
+            </div>
+            <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-5 sm:flex-row">
+              <div className="flex min-w-0 flex-1 flex-col gap-2">
+                <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-lg border border-zinc-800 bg-black">
+                  {exportOutputType === "image" ? (
+                    exportResultUrl ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={exportResultUrl} alt="" className="max-h-full max-w-full object-contain" />
+                    ) : (
+                      <p className="text-xs text-zinc-600">{exportRendering ? "Đang render..." : "Chưa có camera nào để render"}</p>
+                    )
+                  ) : (
+                    <>
+                      {/* SỬA (phản hồi thật user: "khi đang render video chưa xuất hiện trong render
+                          preview chỉ thấy khi đã render xong" — muốn thấy TRỰC TIẾP khung hình đang ghi) —
+                          div này LUÔN có mặt khi ở chế độ Video (không chỉ lúc exportRendering=true) để
+                          videoPreviewContainerRef gắn sẵn từ đầu, tránh lỗi timing (ref null) khi
+                          handleRenderExportVideo mount canvas vào ngay đầu hàm, trước khi React kịp
+                          render lại theo exportRendering. Ẩn bằng CSS (hidden) khi không render, không gỡ
+                          khỏi cây DOM. */}
+                      <div
+                        ref={videoPreviewContainerRef}
+                        className={`flex h-full w-full items-center justify-center ${exportRendering ? "" : "hidden"}`}
+                      />
+                      {exportRendering && exportVideoProgress && (
+                        <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 rounded bg-black/70 px-2 py-1 text-[10px] text-zinc-200">
+                          {exportVideoProgress}
+                        </div>
+                      )}
+                      {!exportRendering &&
+                        (exportVideoUrl ? (
+                          <>
+                            {/* SỬA (phản hồi thật user: "video đã xuất hiện trong render view mình chưa
+                                có nút tắt video đó đi" — nút ✕ để đóng video kết quả, quay về trạng thái
+                                trống để render lại, KHÔNG phải nút đóng cả dialog "Render preview" (đã có
+                                ✕ riêng ở header dialog)). */}
+                            {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
+                            <video src={exportVideoUrl} controls className="max-h-full max-w-full object-contain" />
+                            <button
+                              type="button"
+                              onClick={() => setExportVideoUrl(null)}
+                              title="Đóng video, render lại"
+                              className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-full bg-black/70 text-xs text-zinc-200 hover:bg-black/90"
+                            >
+                              ✕
+                            </button>
+                          </>
+                        ) : exportVideoError ? (
+                          <p className="px-6 text-center text-xs text-red-400">⚠ {exportVideoError}</p>
+                        ) : (
+                          <p className="px-6 text-center text-xs text-zinc-600">Bấm “Render video” để ghi hình.</p>
+                        ))}
+                    </>
+                  )}
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  {exportOutputType === "image"
+                    ? "Render đúng khung hình đang chọn của camera đã chọn."
+                    : "Render frames " + exportRangeStart + "–" + exportRangeEnd + " của camera đã chọn."}
+                </p>
+                {exportOutputType === "video" && (
+                  <button
+                    type="button"
+                    onClick={exportRendering ? handleCancelExportVideo : handleRenderExportVideo}
+                    disabled={!exportRendering && !exportCameraId}
+                    className={
+                      exportRendering
+                        ? "rounded-lg border-2 border-red-500 bg-red-500/20 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-500/30"
+                        : "rounded-lg border-2 border-fuchsia-500 bg-fuchsia-500/20 px-3 py-1.5 text-xs font-semibold text-white hover:bg-fuchsia-500/30 disabled:cursor-not-allowed disabled:opacity-40"
+                    }
+                  >
+                    {exportRendering ? "⏹ Dừng render" : "Render video"}
+                  </button>
+                )}
+              </div>
+              <div className="flex w-full shrink-0 flex-col gap-4 sm:w-56">
+                <div>
+                  <p className="mb-1.5 text-[11px] text-zinc-500">Output type</p>
+                  <div className="flex overflow-hidden rounded-lg border border-zinc-700">
+                    {(["image", "video"] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setExportOutputType(t)}
+                        className={`flex-1 px-3 py-1.5 text-xs font-medium capitalize ${
+                          exportOutputType === t ? "bg-fuchsia-500 text-white" : "text-zinc-300 hover:bg-zinc-800"
+                        }`}
+                      >
+                        {t === "image" ? "Image" : "Video"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <p className="mb-1.5 text-[11px] text-zinc-500">Camera</p>
+                  <select
+                    value={exportCameraId}
+                    onChange={(e) => setExportCameraId(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-xs text-zinc-200 focus:border-fuchsia-500 focus:outline-none"
+                  >
+                    {/* SỬA (phản hồi thật user: "khi không có camera thì lấy màn hình chính để render...
+                        có camera thì chọn camera nào thì tuỳ chọn") — "Current view" (góc orbit đang xem
+                        trong khung 3D chính) LUÔN có mặt trong danh sách, không chỉ hiện khi chưa đặt
+                        camera nào — vẫn chọn được dù đã có camera thật, đúng ý "tuỳ chọn". */}
+                    <option value={EXPORT_CURRENT_VIEW_ID}>Current view</option>
+                    {cameraList.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {exportOutputType === "image" ? (
+                  <div>
+                    <p className="mb-1.5 text-[11px] text-zinc-500">Current frame</p>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={0}
+                        max={Math.round(timelineEndS * 30)}
+                        value={exportFrame}
+                        onChange={(e) => setExportFrame(Number(e.target.value))}
+                        className="h-1 flex-1 accent-fuchsia-500"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        value={exportFrame}
+                        onChange={(e) => setExportFrame(Number(e.target.value) || 0)}
+                        className="w-14 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-1 text-right text-xs text-zinc-200"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div>
+                    <p className="mb-1.5 text-[11px] text-zinc-500">Frame range</p>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={0}
+                        value={exportRangeStart}
+                        onChange={(e) => setExportRangeStart(Number(e.target.value) || 0)}
+                        className="w-16 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-1 text-right text-xs text-zinc-200"
+                      />
+                      <span className="text-xs text-zinc-500">–</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={exportRangeEnd}
+                        onChange={(e) => setExportRangeEnd(Number(e.target.value) || 0)}
+                        className="w-16 rounded border border-zinc-700 bg-zinc-800 px-1.5 py-1 text-right text-xs text-zinc-200"
+                      />
+                    </div>
+                  </div>
+                )}
+                <div>
+                  <p className="mb-1.5 text-[11px] text-zinc-500">Resolution</p>
+                  <select
+                    value={exportResolutionKey}
+                    onChange={(e) => setExportResolutionKey(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-xs text-zinc-200 focus:border-fuchsia-500 focus:outline-none"
+                  >
+                    {EXPORT_RESOLUTIONS.map((r) => {
+                      // SỬA (lỗi thật phát hiện lúc test: cả 3 option "720p/1080p/1440p" đều hiện CÙNG 1
+                      // kích thước — dùng nhầm getExportSize() đọc theo exportResolutionKey ĐANG CHỌN cho
+                      // MỌI option, thay vì tính riêng theo height của TỪNG option r đang render) — tính
+                      // width riêng cho từng mức theo ĐÚNG công thức getExportSize (aspect hiện tại × r.height).
+                      const aspect = EXPORT_ASPECTS.find((a) => a.key === exportAspectKey)?.ratio ?? 16 / 9;
+                      const width = Math.round((r.height * aspect) / 2) * 2;
+                      return (
+                        <option key={r.key} value={r.key}>
+                          {r.label} · {width}×{r.height}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                <div>
+                  <p className="mb-1.5 text-[11px] text-zinc-500">Aspect ratio</p>
+                  <select
+                    value={exportAspectKey}
+                    onChange={(e) => setExportAspectKey(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-xs text-zinc-200 focus:border-fuchsia-500 focus:outline-none"
+                  >
+                    {EXPORT_ASPECTS.map((a) => (
+                      <option key={a.key} value={a.key}>
+                        {a.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setExportModalOpen(false)}
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-fuchsia-500"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={exportOutputType === "image" ? !exportResultUrl : !exportVideoUrl}
+                onClick={exportOutputType === "image" ? handleDownloadExportImage : handleDownloadExportVideo}
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-fuchsia-500 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Download
+              </button>
+              {/* SỬA ("có" — xuất Video) — "Send to canvas" chỉ áp dụng ảnh tĩnh (ô đính kèm prompt chỉ
+                  nhận ảnh) — ẩn hẳn khi đang ở chế độ Video thay vì disable mập mờ, cho rõ ràng không phải
+                  lỗi. */}
+              {exportOutputType === "image" && (
+                <button
+                  type="button"
+                  disabled={!exportResultUrl}
+                  onClick={handleSendExportToCanvas}
+                  className="rounded-lg border-2 border-fuchsia-500 bg-fuchsia-500/20 px-3 py-1.5 text-xs font-semibold text-white hover:bg-fuchsia-500/30 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Send to canvas
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
