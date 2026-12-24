@@ -184,29 +184,64 @@ export async function callOpenRouter(
       ]
     : userInput;
 
-  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userContent },
-      ],
-      max_tokens: maxTokens,
-      temperature,
-      usage: { include: true },
-    }),
-  });
+  // SỬA (bug thật đo được 2026-12-24, nhiều lần đo lại trong ngày) — OpenRouter định tuyến model qua NHIỀU
+  // endpoint provider khác nhau (thấy "routing_funnel" 6 endpoint trong body lỗi 403 "This model is not
+  // available in your region" thật), và lỗi này đã tái hiện y hệt trên NHIỀU model/hãng khác nhau cùng lúc
+  // (gemini-3-flash-preview, gpt-5.1, claude-sonnet-4.6, llama-3.3 — 4 hãng độc lập hoàn toàn, không chia
+  // sẻ hạ tầng) — xác nhận đây là lỗi tầng kết nối OpenRouter, không phải lỗi riêng model/code nào.
+  // SỬA LẦN 2 (phản hồi thật user: "tại sao tạo ra CHỈ là nam" — nếu tỉ lệ lỗi chỉ ~50%/lần độc lập ngẫu
+  // nhiên thì lẽ ra phải có lúc ra đúng kết quả, không phải LUÔN LUÔN sai) — log thật cho thấy có lần
+  // TRƯỢT HẾT CẢ 10 LẦN THỬ (xác suất ngẫu nhiên độc lập ở nền 50% chỉ ~0.1%, cực hiếm) — suy ra lỗi
+  // không rải ĐỀU theo xác suất mỗi request độc lập, mà xảy ra theo CỤM kéo dài liên tục vài giây. Thử
+  // lại 10 lần cách nhau cố định 400ms chỉ trải dài ~4 giây — có thể vẫn nằm TRỌN trong 1 cụm lỗi dài hơn
+  // thế, nên không thoát ra được dù thử nhiều lần. Đổi sang exponential backoff (300ms → 600ms → 1200ms →
+  // ... tối đa 5000ms/lần) để tổng thời gian trải dài ra ~25 GIÂY thay vì 4 giây — tăng cơ hội thoát khỏi
+  // 1 cụm lỗi dài mà không cần tăng số lần thử lên quá nhiều (vẫn rẻ vì mỗi lần gọi nhẹ).
+  const REGION_ERROR_RETRY_LIMIT = 9;
+  const REGION_ERROR_BASE_DELAY_MS = 300;
+  const REGION_ERROR_MAX_DELAY_MS = 5000;
+  let lastErrorStatus = 0;
+  let lastErrorBody = "";
+  for (let attempt = 0; attempt <= REGION_ERROR_RETRY_LIMIT; attempt++) {
+    if (attempt > 0) {
+      const delayMs = Math.min(REGION_ERROR_BASE_DELAY_MS * 2 ** (attempt - 1), REGION_ERROR_MAX_DELAY_MS);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userContent },
+        ],
+        max_tokens: maxTokens,
+        temperature,
+        usage: { include: true },
+      }),
+    });
 
-  if (!response.ok) {
-    throw new Error(`OpenRouter lỗi: ${response.status}`);
+    if (response.ok) {
+      const data = await response.json();
+      return extractOpenRouterResult(data);
+    }
+
+    lastErrorStatus = response.status;
+    lastErrorBody = await response.text().catch(() => "");
+    const isRegionRoutingError = response.status === 403 && lastErrorBody.includes("not available in your region");
+    if (!isRegionRoutingError || attempt === REGION_ERROR_RETRY_LIMIT) break;
   }
+  throw new Error(`OpenRouter lỗi: ${lastErrorStatus}${lastErrorBody ? ` — ${lastErrorBody}` : ""}`);
+}
 
-  const data = await response.json();
+function extractOpenRouterResult(data: {
+  choices?: { message?: { content?: string | null } }[];
+  usage?: { cost?: number; total_tokens?: number };
+}): { output: string; costUsd: number; tokensUsed: number } {
   // Đôi khi provider trả về message.content = null (bị chặn bởi bộ lọc nội dung, hoặc finish_reason
   // khác "stop") dù response HTTP vẫn 200 OK -- ép "as string" trước đây không đúng thực tế runtime,
   // khiến mọi nơi gọi .trim()/.includes() trên "output" bị crash TypeError. Rơi về chuỗi rỗng để các

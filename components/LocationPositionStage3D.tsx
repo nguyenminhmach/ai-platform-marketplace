@@ -785,6 +785,13 @@ export type LocationPositionStage3DHandle = {
     offsetPosition: [number, number, number],
     offsetRotationDeg: [number, number, number]
   ) => boolean;
+  attachPropToCharacterWhenReady: (
+    propUrl: string,
+    characterUrl: string,
+    boneLabel: string,
+    offsetPosition: [number, number, number],
+    offsetRotationDeg: [number, number, number]
+  ) => void;
   detachPropFromCharacter: (propUrl: string) => { worldPosition: [number, number, number]; worldRotationY: number } | null;
   getPropAttachment: (propUrl: string) => { characterUrl: string; boneName: string } | null;
 };
@@ -1420,6 +1427,15 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
         boneName: string; // tên xương THẬT đã tìm thấy lúc gắn (không phải tên hiển thị như "Hông")
         offsetPosition: [number, number, number];
         offsetRotationDeg: [number, number, number];
+        // SỬA (bug thật đo được 2026-12-24: túi gắn đúng khớp nhưng KHÔNG HIỆN HÌNH) — xương (Bone) của
+        // rig Mixamo mang theo scale rất nhỏ kế thừa từ bind pose (đo thật: ~0.0055, không phải 1 như giả
+        // định ban đầu). bone.add(propGroup) chỉ đổi parent, KHÔNG tự bù lại scale — propGroup.scale giữ
+        // nguyên giá trị cũ (vd 0.04, đúng khi còn là con trực tiếp của scene) nên scale THẾ GIỚI thực tế
+        // sau khi gắn = 0.04 × 0.0055 ≈ 0.00022 — nhỏ tới mức vô hình. Lưu lại scale THẾ GIỚI mong muốn
+        // (đo tại thời điểm user bấm "Gắn", TRƯỚC khi reparent) để mỗi lần reapplyPropAttachments chạy lại
+        // (kể cả sau khi dựng lại mannequin, xương mới được tạo lại) đều bù CHÍNH XÁC theo scale thật của
+        // xương lúc đó — không hard-code 1 hằng số cố định.
+        desiredWorldScale: [number, number, number];
       }
     >
   >(new Map());
@@ -4967,7 +4983,17 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     const rect = mount.getBoundingClientRect();
     const mouse = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
     raycasterRef.current.setFromCamera(mouse, camera);
-    const mannequins = scene.children.filter((c): c is THREE.Group => c.userData.isCharacterMannequin);
+    // SỬA (bug thật đo được 2026-12-24, đúng nguyên nhân user báo "đã gắn vào rồi không vào bảng thanh
+    // trượt để chỉnh được") — scene.children.filter chỉ tìm CON TRỰC TIẾP của scene. Sau khi 1 đồ vật
+    // (Props) được gắn vào xương nhân vật (bone.add — xem attachPropToCharacter/reapplyPropAttachments),
+    // nó không còn là con trực tiếp của scene nữa mà lồng sâu trong hệ xương — scene.children.filter sẽ
+    // KHÔNG BAO GIỜ tìm lại được nó, khiến mọi click sau đó chỉ tìm thấy nhân vật (hộp bao to hơn), không
+    // bao giờ chọn lại được chính đồ vật đã gắn. Đổi sang scene.traverse để tìm xuyên mọi cấp lồng nhau —
+    // cùng nguyên tắc đã áp dụng sửa findPropGroup.
+    const mannequins: THREE.Group[] = [];
+    scene.traverse((obj) => {
+      if (obj.userData.isCharacterMannequin === true) mannequins.push(obj as THREE.Group);
+    });
     // SỬA (lỗi thật phát hiện lúc test: bấm đúng giữa người vẫn không chọn được — intersectObjects đi
     // thẳng vào SkinnedMesh con bên trong trả về 0 trúng MỌI nơi) — SkinnedMesh.raycast của three.js
     // raycast theo hình dạng GỐC (bind pose) nhân với object.matrixWorld, KHÔNG áp dụng biến dạng
@@ -7613,19 +7639,27 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       "mixamorig:RightArm",
     ],
   };
+  // SỬA (bug thật đo được 2026-12-24) — ĐỔI từ sc.children.find (chỉ tìm con TRỰC TIẾP của scene) sang
+  // sc.traverse (tìm xuyên suốt mọi cấp lồng nhau) — vì sau khi gắn vào xương (bone.add), propGroup không
+  // còn là con trực tiếp của scene nữa, sc.children.find sẽ KHÔNG BAO GIỜ tìm lại được nó, khiến mọi lần
+  // gọi lại (đổi offset, gỡ phụ kiện, dựng lại mannequin) sau lần gắn đầu tiên đều âm thầm thất bại.
   function findPropGroup(propUrl: string): THREE.Group | null {
     const sc = sceneRef.current;
     if (!sc) return null;
-    return (
-      (sc.children.find(
-        (c) => c.userData.isCharacterMannequin === true && c.userData.characterUrl === propUrl && c.userData.isCameraObject !== true
-      ) as THREE.Group | undefined) ?? null
-    );
+    let found: THREE.Group | null = null;
+    sc.traverse((obj) => {
+      if (found) return;
+      if (obj.userData.isCharacterMannequin === true && obj.userData.characterUrl === propUrl && obj.userData.isCameraObject !== true) {
+        found = obj as THREE.Group;
+      }
+    });
+    return found;
   }
   // Áp LẠI mọi phụ kiện đang gắn (propAttachmentsRef) — gọi mỗi khi effect "Dựng lại mannequin" dựng xong
   // (xem lời gọi ở đó) VÀ ngay sau khi user vừa gắn/chỉnh offset (để thấy hiệu ứng tức thì, không cần đợi
   // 1 lần dựng lại mannequin nào khác mới cập nhật).
   function reapplyPropAttachments() {
+    const sc = sceneRef.current;
     for (const [propUrl, att] of propAttachmentsRef.current) {
       const propGroup = findPropGroup(propUrl);
       const charEntry = characterIKRef.current.get(att.characterUrl);
@@ -7633,11 +7667,33 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       const bone = charEntry.mesh.skeleton.bones.find((b) => b.name === att.boneName);
       if (!bone) continue;
       bone.add(propGroup);
-      propGroup.position.set(att.offsetPosition[0], att.offsetPosition[1], att.offsetPosition[2]);
+      // SỬA (bug thật đo được 2026-12-24, qua console.log trực tiếp giá trị set vào propGroup.position) —
+      // bone.add() chỉ đổi cha, KHÔNG bù scale thế giới. Xương rig Mixamo mang theo scale rất nhỏ kế thừa
+      // từ bind pose (đo thật ~0.0055, không phải 1) — nên KHÔNG CHỈ scale của đồ vật bị thu nhỏ theo, mà
+      // CẢ offsetPosition (độ lệch vị trí) cũng bị "nuốt" theo cùng tỉ lệ đó khi set trực tiếp vào không
+      // gian cục bộ của xương: kéo thanh trượt Lệch X từ 0.15 lên 0.45 (chênh 0.3 mét) chỉ tạo ra chênh
+      // lệch THẾ GIỚI ~0.3 × 0.0055 ≈ 0.0017m — gần như không thấy được bằng mắt, y hệt triệu chứng user
+      // báo "đã gắn vào chỉnh không được". Bù lại CẢ vị trí lẫn scale theo đúng 1 phép tính: chia cho scale
+      // THẬT của xương tại thời điểm này (đo qua matrixWorld, không giả định/hard-code) để offsetPosition
+      // (vd 0.15) đúng nghĩa là MÉT THẾ GIỚI thật như thanh trượt thể hiện (-0.5..0.5), không phụ thuộc vào
+      // xương cụ thể đang gắn có scale bind-pose bao nhiêu.
+      sc?.updateMatrixWorld(true);
+      const boneWorldScale = new THREE.Vector3();
+      bone.matrixWorld.decompose(new THREE.Vector3(), new THREE.Quaternion(), boneWorldScale);
+      propGroup.position.set(
+        att.offsetPosition[0] / (boneWorldScale.x || 1),
+        att.offsetPosition[1] / (boneWorldScale.y || 1),
+        att.offsetPosition[2] / (boneWorldScale.z || 1)
+      );
       propGroup.rotation.set(
         (att.offsetRotationDeg[0] * Math.PI) / 180,
         (att.offsetRotationDeg[1] * Math.PI) / 180,
         (att.offsetRotationDeg[2] * Math.PI) / 180
+      );
+      propGroup.scale.set(
+        att.desiredWorldScale[0] / (boneWorldScale.x || 1),
+        att.desiredWorldScale[1] / (boneWorldScale.y || 1),
+        att.desiredWorldScale[2] / (boneWorldScale.z || 1)
       );
     }
   }
@@ -7655,9 +7711,43 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     if (!charEntry || !candidates) return false;
     const bone = charEntry.mesh.skeleton.bones.find((b) => candidates.includes(b.name));
     if (!bone) return false;
-    propAttachmentsRef.current.set(propUrl, { characterUrl, boneName: bone.name, offsetPosition, offsetRotationDeg });
+    // SỬA (bug thật đo được 2026-12-24) — chụp lại scale THẬT SỰ (thế giới) của đồ vật NGAY TRƯỚC khi gắn/
+    // gắn lại (dùng matrixWorld, không đọc .scale thô) — hoạt động đúng trong cả 2 trường hợp: lần đầu gắn
+    // (còn là con trực tiếp của scene, scale cục bộ = scale thế giới) VÀ gắn lại/đổi offset khi đã đang gắn
+    // (đã lồng trong xương từ trước, scale thế giới lúc này đã là giá trị ĐÚNG do lần áp trước bù rồi) —
+    // cả 2 trường hợp đều cho ra đúng scale mong muốn, không cần phân biệt case.
+    const propGroup = findPropGroup(propUrl);
+    let desiredWorldScale: [number, number, number] = [1, 1, 1];
+    if (propGroup) {
+      sceneRef.current?.updateMatrixWorld(true);
+      const ws = new THREE.Vector3();
+      propGroup.matrixWorld.decompose(new THREE.Vector3(), new THREE.Quaternion(), ws);
+      desiredWorldScale = [ws.x, ws.y, ws.z];
+    }
+    propAttachmentsRef.current.set(propUrl, { characterUrl, boneName: bone.name, offsetPosition, offsetRotationDeg, desiredWorldScale });
     reapplyPropAttachments();
     return true;
+  }
+  // THÊM (tính năng tự động gắn túi theo ảnh 2D) — nhân vật/đồ vật vừa thêm vào state `characters` chưa
+  // chắc đã có Group Three.js thật trong scene ngay (effect "Dựng lại mannequin" chạy ở tick sau), nên gọi
+  // attachPropToCharacter ngay lúc này sẽ thất bại. Copy ĐÚNG khung poll của applyEstimatedPoseWhenReady
+  // (deadline 5000ms, requestAnimationFrame) — chỉ khác điều kiện sẵn sàng là CẢ propGroup lẫn charEntry.
+  function attachPropToCharacterWhenReady(
+    propUrl: string,
+    characterUrl: string,
+    boneLabel: string,
+    offsetPosition: [number, number, number],
+    offsetRotationDeg: [number, number, number]
+  ): void {
+    const deadline = performance.now() + 5000;
+    const tryAttach = () => {
+      if (findPropGroup(propUrl) && characterIKRef.current.get(characterUrl)) {
+        attachPropToCharacter(propUrl, characterUrl, boneLabel, offsetPosition, offsetRotationDeg);
+        return;
+      }
+      if (performance.now() < deadline) requestAnimationFrame(tryAttach);
+    };
+    tryAttach();
   }
   // Gỡ phụ kiện khỏi nhân vật — trả lại làm đồ vật tự do (con trực tiếp của scene), GIỮ NGUYÊN vị trí/góc
   // xoay THẾ GIỚI hiện tại (không "giật" về đâu khác) bằng attach() (Three.js tự tính lại local transform
@@ -8238,6 +8328,7 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       getArmBoneLengths,
       focusViewCounteringTwist,
       attachPropToCharacter,
+      attachPropToCharacterWhenReady,
       detachPropFromCharacter,
       getPropAttachment,
     }),

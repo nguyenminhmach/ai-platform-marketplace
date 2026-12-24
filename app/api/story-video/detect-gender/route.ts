@@ -25,11 +25,15 @@ export async function POST(req: Request) {
     const { output } = await callOpenRouter(GENDER_MODEL, 10, SYSTEM_PROMPT, "Xác định giới tính người trong ảnh.", imageUrl);
     const normalized = output.trim().toLowerCase();
     const gender: "nam" | "nu" = normalized.includes("nu") ? "nu" : "nam";
-    return Response.json({ gender });
+    return Response.json({ gender, usedFallback: false });
   } catch (err) {
     console.error("[detect-gender] Lỗi:", err);
     // SỬA — lỗi phân loại giới tính KHÔNG được chặn cả tính năng chính (dựng dáng) — fallback "nam" (mặc
     // định hiện tại) thay vì trả lỗi 500, nơi gọi coi như "không đoán được" chứ không phải thất bại.
-    return Response.json({ gender: "nam" });
+    // THÊM (phản hồi thật user: "hiện tại chưa thử túi thì đã phát hiện sai nam hay nữ rồi" — lỗi hạ tầng
+    // OpenRouter định tuyến vùng, xem lib/ai-router.ts — trước đây client KHÔNG CÁCH NÀO phân biệt được
+    // "mặc định nam vì ĐÚNG là nam" với "mặc định nam vì GỌI LỖI", khiến user tưởng nhầm là bug logic) —
+    // trả thêm cờ usedFallback để nơi gọi tự quyết định có báo cho user biết hay không, thay vì âm thầm.
+    return Response.json({ gender: "nam", usedFallback: true });
   }
 }

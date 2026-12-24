@@ -709,7 +709,22 @@ export default function ThreeDBuilderClient() {
   // MediaPipe thuần client-side — MediaPipe chỉ cho toạ độ khớp, không phân loại được giới tính, nên vẫn
   // cần gọi route này riêng). Lỗi phân loại (mạng/parse) không chặn tính năng chính — fallback về preset
   // "Nam" (hành vi cũ) nếu gọi lỗi, giống cách route tự fallback "nam" khi AI lỗi.
+  const [genderBagDetectionWarning, setGenderBagDetectionWarning] = useState<string | null>(null);
   async function spawnCharacterMatchingGender(imageUrl: string): Promise<string> {
+    // SỬA (bug thật đo được 2026-12-24, qua script test độc lập: gọi 2 request Y HỆT cùng lúc → 6/6 LẦN
+    // ĐỀU THẤT BẠI 403 "not available in your region"; gọi TUẦN TỰ từng cái 1 → 6/6 LẦN ĐỀU THÀNH CÔNG) —
+    // tài khoản OpenRouter này có giới hạn SỐ REQUEST ẢNH ĐỒNG THỜI cho model này (không phải ngẫu nhiên
+    // như tưởng ban đầu) — 2 request chạy Promise.allSettled (song song) với CÙNG model luôn đụng giới hạn
+    // đó, nên "tất cả hình 3d đều ra Nam, không đeo túi" dù ảnh gốc là nữ/có túi — không phải lỗi đoán sai,
+    // mà 2 lệnh gọi luôn thất bại trước khi kịp đoán. Đổi sang gọi TUẦN TỰ (await từng cái, không
+    // Promise.allSettled) — đổi lấy thêm ~1-2s độ trễ để đổi lấy tỉ lệ thành công gần như tuyệt đối, xứng
+    // đáng hơn nhiều so với gọi song song mà luôn thất bại.
+    // THÊM (phản hồi thật user: "hiện tại chưa thử túi thì đã phát hiện sai nam hay nữ rồi" — lỗi hạ tầng
+    // OpenRouter định tuyến vùng khiến route fallback âm thầm, user tưởng nhầm là bug logic vì không cách
+    // nào biết "ra Nam" là ĐÚNG hay do GỌI LỖI) — theo dõi riêng từng cờ usedFallback, gộp thành 1 cảnh báo
+    // hiện rõ trên UI thay vì âm thầm sai (xem poseLibraryTargetPicker, setGenderBagDetectionWarning).
+    let genderFailed = false;
+    let bagFailed = false;
     let gender: "nam" | "nu" = "nam";
     try {
       const res = await fetch("/api/story-video/detect-gender", {
@@ -719,12 +734,48 @@ export default function ThreeDBuilderClient() {
       });
       const data = await res.json();
       if (data?.gender === "nu") gender = "nu";
+      if (data?.usedFallback === true) genderFailed = true;
     } catch {
-      // bỏ qua lỗi — dùng mặc định "nam" đã gán ở trên, không chặn spawn nhân vật.
+      genderFailed = true;
+    }
+    let hasBag = false;
+    try {
+      const res = await fetch("/api/story-video/detect-bag-accessory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageUrl }),
+      });
+      const data = await res.json();
+      if (data?.hasBag === true) hasBag = true;
+      if (data?.usedFallback === true) bagFailed = true;
+    } catch {
+      bagFailed = true;
+    }
+    if (genderFailed && bagFailed) {
+      setGenderBagDetectionWarning("Không nhận diện được giới tính và túi từ ảnh (lỗi tạm thời khi gọi AI) — đã dùng mặc định Nam/không túi, chọn lại thủ công nếu cần.");
+    } else if (genderFailed) {
+      setGenderBagDetectionWarning("Không nhận diện được giới tính từ ảnh (lỗi tạm thời khi gọi AI) — đã dùng mặc định Nam, chọn lại thủ công nếu cần.");
+    } else if (bagFailed) {
+      setGenderBagDetectionWarning("Không nhận diện được có túi hay không từ ảnh (lỗi tạm thời khi gọi AI) — mặc định không thêm túi, tự gắn thủ công nếu cần.");
+    } else {
+      setGenderBagDetectionWarning(null);
     }
     const preset = allCharacterPresets.find((p) => p.label === (gender === "nu" ? "Nữ" : "Nam")) ?? allCharacterPresets[0];
     const newUrl = addCharacter(preset);
     handleCharacterSelect(newUrl);
+    // THÊM — ảnh có người đeo túi → tự thêm + gắn đúng prop "Túi đeo chéo" vào khớp Hông của nhân vật vừa
+    // dựng, không cần user thao tác tay (Props → chọn nhân vật/khớp → Gắn thủ công). Dùng ĐÚNG offset mặc
+    // định khi vừa gắn lần đầu — HẰNG SỐ CỐ ĐỊNH, KHÔNG đọc từ state propAttachOffsetPos/propAttachOffsetRotDeg
+    // (state đó là giá trị thanh trượt đang hiển thị cho BẤT KỲ prop nào user đang chỉnh tay, có thể đã bị
+    // kéo lệch khỏi mặc định — đọc từ đó sẽ vô tình làm mọi lần tự động gắn sau này lây giá trị chỉnh tay
+    // không liên quan). Khớp "Hông" vì đây là khớp đã test kỹ nhất, ổn định nhất.
+    if (hasBag) {
+      const bagPreset = PROP_PRESETS.find((p) => p.key === "prop-bag-crossbody");
+      if (bagPreset) {
+        const bagUrl = addCharacter(bagPreset);
+        stageRef.current?.attachPropToCharacterWhenReady(bagUrl, newUrl, "hips", [0.15, 0, 0.05], [0, 0, 0]);
+      }
+    }
     return newUrl;
   }
   // THÊM (phản hồi thật user: "có cách nào để mình không phải đánh dấu các khớp thủ công không" — xem
@@ -3736,6 +3787,9 @@ export default function ThreeDBuilderClient() {
   const poseLibraryTabBody = (
     <div>
       {poseLibraryTargetPicker}
+      {genderBagDetectionWarning && (
+        <p className="mb-3 text-xs text-amber-400">⚠ {genderBagDetectionWarning}</p>
+      )}
       <div className="mb-3 flex gap-1.5 text-xs">
         <button
           type="button"
