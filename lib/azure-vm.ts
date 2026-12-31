@@ -94,11 +94,12 @@ export async function dispatchRunCommand(
   const body = {
     location: "eastus",
     properties: {
-      // SỬA (phát hiện lúc test thật, job #3): "scriptShell: Powershell7" đòi PowerShell 7 (pwsh.exe) —
-      // VM này mới chỉ xác nhận có Windows PowerShell 5.1 (đúng cái Portal "RunPowerShellScript" dùng,
-      // đã chạy thành công nhiều lần thủ công trong phiên này). Dùng commandId đó thay vì scriptShell để
-      // khớp đúng cơ chế đã verify hoạt động, không đoán.
-      source: { script, commandId: "RunPowerShellScript" },
+      // SỬA (phát hiện lúc test thật, job #4): Azure trả lỗi 400 thật "source.commandId cannot be used
+      // together with source.script" — commandId chỉ dùng cho lệnh dựng sẵn, không đi kèm script tự viết
+      // được. "scriptShell" cũng không phải field hợp lệ của resource này (có thể bị âm thầm bỏ qua ở lần
+      // thử trước, không phải nguyên nhân thật của lỗi job #2/#3). Chỉ để "script" — Windows VM tự chạy
+      // bằng PowerShell mặc định khi không chỉ định commandId (khớp hành vi legacy RunCommand).
+      source: { script },
       asyncExecution: true,
       timeoutInSeconds,
       treatFailureAsDeploymentFailure: false,
