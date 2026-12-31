@@ -49,6 +49,18 @@ export function buildMocapOrchestrationScript(params: {
   // chỉ các giá trị truyền qua tham số hàm này (sourceVideoUrl, signedUploadUrl...) được chèn thẳng
   // vào chuỗi bằng nội suy TypeScript lúc build script, mọi "$xxx" còn lại chạy trên VM.
   return `$ErrorActionPreference = 'Stop'
+
+# Capture lỗi tự kiểm soát độ dài (đầu + cuối) — phát hiện lúc test thật: để mặc định Azure/PowerShell
+# tự cắt chuỗi lỗi quá dài sẽ ra chuỗi cụt vô nghĩa (vd "gemx_reconstruct…", mất hết nội dung lỗi thật).
+# Lấy cả đoạn ĐẦU (thường là tên lệnh/bước) và đoạn CUỐI (traceback Python thường để lỗi thật ở cuối).
+function Get-Diag($text, $label) {
+  $t = [string]$text
+  if ($t.Length -le 1200) { return "$label : $t" }
+  $head = $t.Substring(0, 600)
+  $tail = $t.Substring($t.Length - 600)
+  return "$label (dau): $head ... $label (cuoi): $tail"
+}
+
 try {
   $work = 'C:\\RGBMoCap\\work'
   if (Test-Path $work) { Remove-Item -Recurse -Force $work }
@@ -58,13 +70,16 @@ try {
 
   Set-Location C:\\RGBMoCap
   $reconstructOut = .\\RGBMoCapCLI.cmd reconstruct "$work\\input.mp4" --model gemx --project "$work\\proj" --json 2>&1 | Out-String
-  if ($reconstructOut -notmatch '"ok":\\s*true') { throw "reconstruct that bai: $reconstructOut" }
+  $reconstructOut | Set-Content -Path "$work\\reconstruct_out.txt" -Encoding utf8
+  if ($reconstructOut -notmatch '"ok":\\s*true') { throw (Get-Diag $reconstructOut "reconstruct that bai") }
 
   $exportOut = .\\RGBMoCapCLI.cmd export "$work\\proj" --model gemx --format fbx --output-dir "$work\\export" --json 2>&1 | Out-String
-  if ($exportOut -notmatch '"ok":\\s*true') { throw "export that bai: $exportOut" }
+  $exportOut | Set-Content -Path "$work\\export_out.txt" -Encoding utf8
+  if ($exportOut -notmatch '"ok":\\s*true') { throw (Get-Diag $exportOut "export that bai") }
 
   $characterOut = .\\RGBMoCapCLI.cmd character "$work\\proj" --model gemx --asset "C:\\RGBMoCap\\xbot-male-target.fbx" --output "$work\\result.fbx" --json 2>&1 | Out-String
-  if ($characterOut -notmatch '"ok":\\s*true') { throw "character (retarget) that bai: $characterOut" }
+  $characterOut | Set-Content -Path "$work\\character_out.txt" -Encoding utf8
+  if ($characterOut -notmatch '"ok":\\s*true') { throw (Get-Diag $characterOut "character (retarget) that bai") }
 
   $pyScript = "$work\\fbx_to_glb.py"
   @'
