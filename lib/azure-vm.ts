@@ -94,7 +94,11 @@ export async function dispatchRunCommand(
   const body = {
     location: "eastus",
     properties: {
-      source: { script, scriptShell: "Powershell7" },
+      // SỬA (phát hiện lúc test thật, job #3): "scriptShell: Powershell7" đòi PowerShell 7 (pwsh.exe) —
+      // VM này mới chỉ xác nhận có Windows PowerShell 5.1 (đúng cái Portal "RunPowerShellScript" dùng,
+      // đã chạy thành công nhiều lần thủ công trong phiên này). Dùng commandId đó thay vì scriptShell để
+      // khớp đúng cơ chế đã verify hoạt động, không đoán.
+      source: { script, commandId: "RunPowerShellScript" },
       asyncExecution: true,
       timeoutInSeconds,
       treatFailureAsDeploymentFailure: false,
