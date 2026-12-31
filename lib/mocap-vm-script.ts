@@ -68,16 +68,23 @@ try {
 
   Invoke-WebRequest -Uri '${sourceVideoUrl}' -OutFile "$work\\input.mp4"
 
+  # SỬA (phát hiện lúc test thật, job #4/#5): "2>&1" gộp stderr vào output, cùng với
+  # "$ErrorActionPreference = 'Stop'" khiến PowerShell biến MỘT DÒNG LOG TIẾN TRÌNH BÌNH THƯỜNG (không
+  # phải lỗi) của CLI thành lỗi nghiêm trọng và DỪNG NGAY GIỮA CHỪNG — xác nhận thật bằng cách đọc trực
+  # tiếp thư mục $work\proj sau "thất bại": file kết quả SOMA/GEM-X thật đã có (reconstruct thực ra ĐANG
+  # chạy đúng), chỉ là PowerShell tưởng lỗi và throw sớm. KHÔNG dùng "2>&1" nữa — chỉ bắt stdout (nơi
+  # CLI in dòng JSON --json thật), để stderr (log tiến trình) chảy riêng, không bị PowerShell diễn giải
+  # thành lỗi.
   Set-Location C:\\RGBMoCap
-  $reconstructOut = .\\RGBMoCapCLI.cmd reconstruct "$work\\input.mp4" --model gemx --project "$work\\proj" --json 2>&1 | Out-String
+  $reconstructOut = & .\\RGBMoCapCLI.cmd reconstruct "$work\\input.mp4" --model gemx --project "$work\\proj" --json | Out-String
   $reconstructOut | Set-Content -Path "$work\\reconstruct_out.txt" -Encoding utf8
   if ($reconstructOut -notmatch '"ok":\\s*true') { throw (Get-Diag $reconstructOut "reconstruct that bai") }
 
-  $exportOut = .\\RGBMoCapCLI.cmd export "$work\\proj" --model gemx --format fbx --output-dir "$work\\export" --json 2>&1 | Out-String
+  $exportOut = & .\\RGBMoCapCLI.cmd export "$work\\proj" --model gemx --format fbx --output-dir "$work\\export" --json | Out-String
   $exportOut | Set-Content -Path "$work\\export_out.txt" -Encoding utf8
   if ($exportOut -notmatch '"ok":\\s*true') { throw (Get-Diag $exportOut "export that bai") }
 
-  $characterOut = .\\RGBMoCapCLI.cmd character "$work\\proj" --model gemx --asset "C:\\RGBMoCap\\xbot-male-target.fbx" --output "$work\\result.fbx" --json 2>&1 | Out-String
+  $characterOut = & .\\RGBMoCapCLI.cmd character "$work\\proj" --model gemx --asset "C:\\RGBMoCap\\xbot-male-target.fbx" --output "$work\\result.fbx" --json | Out-String
   $characterOut | Set-Content -Path "$work\\character_out.txt" -Encoding utf8
   if ($characterOut -notmatch '"ok":\\s*true') { throw (Get-Diag $characterOut "character (retarget) that bai") }
 
