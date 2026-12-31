@@ -880,6 +880,20 @@ export default function ThreeDBuilderClient() {
   const sam3dPhotoFileInputRef = useRef<HTMLInputElement | null>(null);
   const [sam3dPhotoLoading, setSam3dPhotoLoading] = useState(false);
   const [sam3dPhotoError, setSam3dPhotoError] = useState<string | null>(null);
+  // THÊM (tính năng "Video → 3D Animation", RGB MoCap/GEM-X — xem kế hoạch Phase 1, bán tự động) — khác
+  // hẳn luồng pose-từ-ảnh ở trên (tạo 1 dáng TĨNH): đây là xử lý NGOÀI trình duyệt trên VM GPU riêng, mất
+  // vài giờ (Claude tự xử lý tay, không có worker tự động), nên cần job queue + poll trạng thái thay vì
+  // gọi API đồng bộ. status: "idle" (chưa gửi gì) | "uploading" (đang tải video lên) | "pending"/
+  // "processing" (đã tạo job, đang chờ/đang xử lý) | "done" | "failed".
+  const mocapVideoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [mocapStatus, setMocapStatus] = useState<"idle" | "uploading" | "pending" | "processing" | "done" | "failed">("idle");
+  const [mocapError, setMocapError] = useState<string | null>(null);
+  const mocapPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (mocapPollRef.current) clearInterval(mocapPollRef.current);
+    };
+  }, []);
   async function handleSam3dPhotoFile(file: File) {
     setSam3dPhotoError(null);
     setSam3dPhotoLoading(true);
@@ -919,6 +933,58 @@ export default function ThreeDBuilderClient() {
       setSam3dPhotoError(err instanceof Error ? err.message : "Có lỗi xảy ra");
     } finally {
       setSam3dPhotoLoading(false);
+    }
+  }
+  // Poll /api/mocap/status mỗi 10 giây tới khi "done"/"failed" — job xử lý tay bởi Claude nên KHÔNG có
+  // webhook, chỉ còn cách hỏi lại định kỳ (xem kế hoạch Phase 1, mục "Quy trình xử lý 1 job").
+  function pollMocapJob(jobId: number, characterUrl: string) {
+    if (mocapPollRef.current) clearInterval(mocapPollRef.current);
+    mocapPollRef.current = setInterval(async () => {
+      try {
+        const res = await fetch(`/api/mocap/status?jobId=${jobId}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error ?? "Không hỏi được trạng thái job");
+        if (data.status === "done" && data.outputGlbUrl) {
+          if (mocapPollRef.current) clearInterval(mocapPollRef.current);
+          await stageRef.current?.applyMocapAnimation(characterUrl, data.outputGlbUrl);
+          setMocapStatus("done");
+        } else if (data.status === "failed") {
+          if (mocapPollRef.current) clearInterval(mocapPollRef.current);
+          setMocapError(data.errorMessage ?? "Xử lý thất bại");
+          setMocapStatus("failed");
+        } else {
+          setMocapStatus(data.status);
+        }
+      } catch (err) {
+        // Lỗi mạng tạm thời khi poll — KHÔNG dừng hẳn, thử lại ở lượt sau (khác hẳn lỗi submit ban đầu).
+        console.error("Lỗi hỏi trạng thái mocap job:", err);
+      }
+    }, 10000);
+  }
+  async function handleMocapVideoFile(file: File) {
+    setMocapError(null);
+    if (!selectedChar) {
+      setMocapError("Chọn 1 nhân vật trước — tính năng này chỉ áp chuyển động lên nhân vật đã có, không tự tạo nhân vật mới.");
+      return;
+    }
+    setMocapStatus("uploading");
+    try {
+      const videoUrl = await uploadFileDirect(file, "/api/mocap/upload", "mocap-videos", {
+        maxBytes: 100 * 1024 * 1024,
+        allowedExt: ["mp4", "mov", "webm"],
+      });
+      const res = await fetch("/api/mocap/submit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ videoUrl }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Không tạo được job");
+      setMocapStatus("pending");
+      pollMocapJob(data.jobId, selectedChar.url);
+    } catch (err) {
+      setMocapError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+      setMocapStatus("failed");
     }
   }
   // THÊM (phản hồi thật user: "thử cách A trước" — sau khi phân tích vì sao chân AI đoán đúng cao còn tay
@@ -3659,6 +3725,39 @@ export default function ThreeDBuilderClient() {
           )}
         </div>
       )}
+      <div className="mt-1 border-t border-zinc-800 pt-2">
+        <p className="mb-1.5 text-[11px] text-zinc-500">
+          Thử nghiệm: dò CHUYỂN ĐỘNG từ 1 video (không phải dáng tĩnh) và áp lên nhân vật đang chọn — xử lý trên máy chủ
+          GPU riêng, đội ngũ xử lý thủ công nên có thể mất vài giờ mới xong, không phải tức thời.
+        </p>
+        <button
+          type="button"
+          disabled={mocapStatus === "uploading" || mocapStatus === "pending" || mocapStatus === "processing"}
+          onClick={() => mocapVideoFileInputRef.current?.click()}
+          className="rounded-lg border-2 border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-fuchsia-500 disabled:opacity-50"
+        >
+          {mocapStatus === "uploading"
+            ? "Đang tải video lên..."
+            : mocapStatus === "pending"
+              ? "Đã gửi, đang chờ xử lý..."
+              : mocapStatus === "processing"
+                ? "Đang xử lý..."
+                : "Chọn video chuyển động..."}
+        </button>
+        {mocapStatus === "done" && <p className="mt-1 text-xs text-emerald-400">✓ Đã áp chuyển động lên nhân vật</p>}
+        {mocapError && <p className="mt-1 text-xs text-red-400">{mocapError}</p>}
+      </div>
+      <input
+        ref={mocapVideoFileInputRef}
+        type="file"
+        accept="video/*"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) await handleMocapVideoFile(file);
+        }}
+      />
       {videoPoseDebug && (
         <div className="flex items-center gap-2">
           <button

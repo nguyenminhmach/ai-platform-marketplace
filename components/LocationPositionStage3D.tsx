@@ -649,6 +649,12 @@ export type LocationPositionStage3DHandle = {
   getCharacterMotionNames: (characterUrl: string) => string[];
   // Model của nhân vật này có bản Mirror đi kèm không — panel "Motions" dùng để ẩn/hiện toggle Mirror.
   getCharacterMirrorAvailable: (characterUrl: string) => boolean;
+  // THÊM (tính năng "Video → 3D Animation", RGB MoCap/GEM-X — xem kế hoạch Phase 1) — tải 1 file .glb
+  // chứa ĐÚNG 1 animation clip (đã retarget sẵn sang rig Mixamo bằng script Blender riêng, xem
+  // scripts/mocap-retarget-to-glb.py), thêm clip đó vào ĐÚNG motionMixersRef entry của nhân vật này (không
+  // tạo mixer/hệ thống song song — tái dùng y hệt setCharacterMotion để có crossfade/speed/trim miễn phí),
+  // rồi phát ngay. Ném lỗi nếu nhân vật chưa có mixer (model chưa tải xong) hoặc GLB không có animation nào.
+  applyMocapAnimation: (characterUrl: string, glbUrl: string) => Promise<void>;
   // SỬA (phản hồi thật user: kéo thanh trượt thời gian, nhân vật phải dừng khi ra khỏi khoảng động tác) —
   // ghim action đang chạy của nhân vật vào đúng mốc giây timeInClipS (tính từ lúc clip bắt đầu), dùng khi
   // scrub playhead trên timeline — xem seekCharacterMotion.
@@ -6676,6 +6682,24 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     return (motionMixersRef.current.get(characterUrl)?.mirrorClips?.length ?? 0) > 0;
   }
 
+  // THÊM (tính năng "Video → 3D Animation", RGB MoCap/GEM-X — xem kế hoạch Phase 1) — tải 1 .glb đã
+  // retarget sẵn (script Blender riêng, không phải FBX gốc — browser không có FBXLoader, xem Context trong
+  // kế hoạch), lấy animation clip DUY NHẤT trong đó, thêm vào entry.clips của nhân vật (nếu trùng tên clip
+  // cũ từ 1 lần gọi trước thì thay thế, không phình danh sách mỗi lần thử lại) rồi gọi setCharacterMotion
+  // như mọi động tác khác — tái dùng nguyên crossfade/speed/trim, không viết thêm logic phát riêng.
+  const MOCAP_CLIP_NAME = "GEM-X Mocap";
+  async function applyMocapAnimation(characterUrl: string, glbUrl: string): Promise<void> {
+    const entry = motionMixersRef.current.get(characterUrl);
+    if (!entry) throw new Error("Nhân vật chưa sẵn sàng (model chưa tải xong)");
+    const loader = new GLTFLoader();
+    const gltf = await loader.loadAsync(glbUrl);
+    const clip = gltf.animations[0];
+    if (!clip) throw new Error("File animation không có clip nào");
+    clip.name = MOCAP_CLIP_NAME;
+    entry.clips = [...entry.clips.filter((c) => c.name !== MOCAP_CLIP_NAME), clip];
+    setCharacterMotion(characterUrl, MOCAP_CLIP_NAME);
+  }
+
   // SỬA (phản hồi thật user, video mẫu topview.ai: "khi thanh trượt thời gian trượt qua thời gian chuyển
   // động nhân vật phải dừng" — kéo playhead trên timeline, nhân vật phải hiện ĐÚNG dáng tại đúng mốc giây
   // đó, dừng hẳn khi playhead ra khỏi khoảng gán cho động tác) — ghim action ĐANG CHẠY của nhân vật này vào
@@ -8295,6 +8319,7 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       setCharacterMotionWhenReady,
       getCharacterMotionNames,
       getCharacterMirrorAvailable,
+      applyMocapAnimation,
       seekCharacterMotion,
       setPathTarget,
       renderCameraSnapshot,
