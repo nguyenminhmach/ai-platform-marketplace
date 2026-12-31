@@ -66,7 +66,10 @@ try {
   if (Test-Path $work) { Remove-Item -Recurse -Force $work }
   New-Item -ItemType Directory -Path $work | Out-Null
 
-  Invoke-WebRequest -Uri '${sourceVideoUrl}' -OutFile "$work\\input.mp4"
+  # -UseBasicParsing: KHÔNG dùng engine Internet Explorer để parse response (mặc định của
+  # Invoke-WebRequest trên PowerShell 5.1) — VM chưa chạy qua first-launch IE nên thiếu nó sẽ lỗi
+  # "Internet Explorer engine is not available". Dùng basic parsing là đủ, không cần .ParsedHtml.
+  Invoke-WebRequest -UseBasicParsing -Uri '${sourceVideoUrl}' -OutFile "$work\\input.mp4"
 
   # SỬA (phát hiện lúc test thật, job #4/#5): "2>&1" gộp stderr vào output, cùng với
   # "$ErrorActionPreference = 'Stop'" khiến PowerShell biến MỘT DÒNG LOG TIẾN TRÌNH BÌNH THƯỜNG (không
@@ -97,7 +100,7 @@ ${FBX_TO_GLB_PYTHON}
   & $blenderExe -b -P $pyScript -- "$work\\result.fbx" "$work\\result.glb"
   if (-not (Test-Path "$work\\result.glb")) { throw "Blender khong tao duoc result.glb" }
 
-  Invoke-WebRequest -Method Put -Uri '${signedUploadUrl}' -InFile "$work\\result.glb" -ContentType 'model/gltf-binary' -Headers @{ 'x-upsert' = 'true'; 'cache-control' = 'max-age=3600' }
+  Invoke-WebRequest -UseBasicParsing -Method Put -Uri '${signedUploadUrl}' -InFile "$work\\result.glb" -ContentType 'model/gltf-binary' -Headers @{ 'x-upsert' = 'true'; 'cache-control' = 'max-age=3600' }
 
   Write-Output (ConvertTo-Json @{ ok = $true })
 } catch {
