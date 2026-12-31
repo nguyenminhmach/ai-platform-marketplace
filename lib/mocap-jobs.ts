@@ -210,7 +210,13 @@ export async function tickMocapJobs(): Promise<{ action: string; jobId?: number 
         // (vd "executionState=Failed"), output mới có dòng JSON {"ok":false,"error":"..."} thật script in
         // ra lúc catch, hoặc log chi tiết của bước CLI nào vừa throw. Quan trọng vì sau khi deallocateVm(),
         // Azure xoá/reset instanceView của run command — không đọc lại được nữa, phải lưu NGAY lúc này.
-        const detail = [result.error, result.output].filter(Boolean).join(" | ").slice(0, 4000);
+        // SỬA (phát hiện lúc test thật, job #6): .slice(0, 4000) giữ phần ĐẦU — nhưng log CLI dài (reconstruct/
+        // character in rất nhiều dòng tiến trình thật trước dòng JSON kết luận cuối cùng) nên cắt mất đúng
+        // phần quan trọng nhất ở CUỐI (kết quả/lỗi thật). Giữ 1 đoạn đầu ngắn (biết đang ở bước nào) + phần
+        // CUỐI dài hơn nhiều (nơi JSON kết luận hoặc traceback thật nằm).
+        const full = [result.error, result.output].filter(Boolean).join(" | ");
+        const detail =
+          full.length <= 7000 ? full : `${full.slice(0, 500)} ...[cắt bớt giữa]... ${full.slice(-6000)}`;
         await failJob(job, detail || "Script xử lý trên VM báo lỗi (không có chi tiết)");
       }
       await azure.deallocateVm();
