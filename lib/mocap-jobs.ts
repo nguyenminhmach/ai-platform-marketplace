@@ -90,9 +90,13 @@ async function failJob(job: MocapJobRow, errorMessage: string): Promise<void> {
 export async function tickMocapJobs(): Promise<{ action: string; jobId?: number }> {
   const supabase = getSupabaseAdmin();
 
-  const { data: lockAcquired } = await supabase.rpc("mocap_cron_try_lock");
-  if (!lockAcquired) return { action: "skipped_locked" };
-
+  // SỬA (phát hiện lúc test thật, job #2): ban đầu có dùng pg_try_advisory_lock/pg_advisory_unlock qua
+  // 2 lệnh supabase.rpc() riêng để chống 2 tick chồng nhau — NHƯNG khoá cấp session của Postgres không
+  // nhả đúng khi đi qua PostgREST/connection pooler (PgBouncer transaction mode): try_lock và unlock có
+  // thể chạy trên 2 connection vật lý KHÁC NHAU trong pool, nên connection giữ khoá không bao giờ được
+  // 1 session nào gọi unlock nữa — kẹt "skipped_locked" vĩnh viễn (đã xảy ra thật, phải tự
+  // pg_advisory_unlock_all() tay mới gỡ được). Bỏ hẳn khoá — mọi thao tác Azure ở đây (start/deallocate/
+  // dispatch) đều idempotent, 2 tick trùng giờ cùng lắm gọi lặp 1 lệnh vô hại, không cần khoá.
   try {
     const { data: activeJobs } = await supabase
       .from("mocap_jobs")
@@ -202,7 +206,12 @@ export async function tickMocapJobs(): Promise<{ action: string; jobId?: number 
           })
           .eq("id", job.id);
       } else {
-        await failJob(job, result.error || "Script xử lý trên VM báo lỗi");
+        // Lưu CẢ error lẫn output (log/stdout thật của script) — chỉ error thường rỗng/chung chung
+        // (vd "executionState=Failed"), output mới có dòng JSON {"ok":false,"error":"..."} thật script in
+        // ra lúc catch, hoặc log chi tiết của bước CLI nào vừa throw. Quan trọng vì sau khi deallocateVm(),
+        // Azure xoá/reset instanceView của run command — không đọc lại được nữa, phải lưu NGAY lúc này.
+        const detail = [result.error, result.output].filter(Boolean).join(" | ").slice(0, 4000);
+        await failJob(job, detail || "Script xử lý trên VM báo lỗi (không có chi tiết)");
       }
       await azure.deallocateVm();
       return { action: "processing_resolved", jobId: job.id };
@@ -214,7 +223,8 @@ export async function tickMocapJobs(): Promise<{ action: string; jobId?: number 
     }
 
     return { action: "unknown_stage", jobId: job.id };
-  } finally {
-    await supabase.rpc("mocap_cron_unlock");
+  } catch (err) {
+    console.error("[mocap-jobs] tick lỗi:", err);
+    throw err;
   }
 }
