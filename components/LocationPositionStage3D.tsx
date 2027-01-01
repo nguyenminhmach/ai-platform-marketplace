@@ -655,6 +655,10 @@ export type LocationPositionStage3DHandle = {
   // tạo mixer/hệ thống song song — tái dùng y hệt setCharacterMotion để có crossfade/speed/trim miễn phí),
   // rồi phát ngay. Ném lỗi nếu nhân vật chưa có mixer (model chưa tải xong) hoặc GLB không có animation nào.
   applyMocapAnimation: (characterUrl: string, glbUrl: string) => Promise<void>;
+  // Bản "chờ sẵn sàng" của applyMocapAnimation — dùng khi khách vừa addCharacter 1 nhân vật MỚI trong
+  // bảng gán nhiều người (xem kế hoạch Phase 3): model .glb tải bất đồng bộ, chưa chắc có mixer ngay khung
+  // hình kế tiếp — copy đúng khung poll của applyEstimatedPoseWhenReady/setCharacterMotionWhenReady.
+  applyMocapAnimationWhenReady: (characterUrl: string, glbUrl: string) => void;
   // SỬA (phản hồi thật user: kéo thanh trượt thời gian, nhân vật phải dừng khi ra khỏi khoảng động tác) —
   // ghim action đang chạy của nhân vật vào đúng mốc giây timeInClipS (tính từ lúc clip bắt đầu), dùng khi
   // scrub playhead trên timeline — xem seekCharacterMotion.
@@ -6700,6 +6704,18 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     setCharacterMotion(characterUrl, MOCAP_CLIP_NAME);
   }
 
+  function applyMocapAnimationWhenReady(characterUrl: string, glbUrl: string): void {
+    const deadline = performance.now() + 5000;
+    const tryApply = () => {
+      if (motionMixersRef.current.get(characterUrl)) {
+        applyMocapAnimation(characterUrl, glbUrl).catch((err) => console.error("applyMocapAnimationWhenReady:", err));
+        return;
+      }
+      if (performance.now() < deadline) requestAnimationFrame(tryApply);
+    };
+    tryApply();
+  }
+
   // SỬA (phản hồi thật user, video mẫu topview.ai: "khi thanh trượt thời gian trượt qua thời gian chuyển
   // động nhân vật phải dừng" — kéo playhead trên timeline, nhân vật phải hiện ĐÚNG dáng tại đúng mốc giây
   // đó, dừng hẳn khi playhead ra khỏi khoảng gán cho động tác) — ghim action ĐANG CHẠY của nhân vật này vào
@@ -8320,6 +8336,7 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       getCharacterMotionNames,
       getCharacterMirrorAvailable,
       applyMocapAnimation,
+      applyMocapAnimationWhenReady,
       seekCharacterMotion,
       setPathTarget,
       renderCameraSnapshot,

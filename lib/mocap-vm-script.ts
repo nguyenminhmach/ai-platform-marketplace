@@ -35,19 +35,30 @@ bpy.ops.export_scene.gltf(
 print("DONE_FBX_TO_GLB")
 `;
 
+export type MocapPersonBox = { x: number; y: number; width: number; height: number };
+
+// SỬA (Phase 3 — hỗ trợ nhiều người, xem kế hoạch): verify thật 2027-01-01 xác nhận GEM-X từ chối MỌI cờ
+// multi-person (--find-person/--people đều bị lỗi "uses a single actor"), nhưng nếu crop video trước sao
+// cho mỗi lần reconstruct chỉ còn nhìn thấy ĐÚNG 1 người, GEM-X chạy bình thường y hệt video 1-người — đã
+// test thật 2 crop từ 1 video 2 người, cả 2 đều "ok":true. Kiến trúc mới: lặp pipeline cũ (reconstruct→
+// export→character→Blender→upload) ĐỘC LẬP theo từng box khách đã vẽ, KHÔNG dùng --find-person/--people
+// nữa. boxes rỗng = hành vi cũ y hệt (1 người, không crop) — video 1 người không đổi 1 bit nào.
 export function buildMocapOrchestrationScript(params: {
   sourceVideoUrl: string;
-  supabaseUrl: string;
-  bucket: string;
-  objectPath: string;
-  uploadToken: string;
+  jobId: number;
+  boxes: MocapPersonBox[];
+  callbackUrl: string;
+  vmCallbackSecret: string;
 }): string {
-  const { sourceVideoUrl, supabaseUrl, bucket, objectPath, uploadToken } = params;
-  const signedUploadUrl = `${supabaseUrl}/storage/v1/object/upload/sign/${bucket}/${objectPath}?token=${uploadToken}`;
+  const { sourceVideoUrl, jobId, boxes, callbackUrl, vmCallbackSecret } = params;
+  // Sentinel {width:0,height:0} = "không crop, dùng thẳng video gốc" — đúng 1 phần tử khi boxes rỗng,
+  // giữ nguyên hành vi 1-người cũ tuyệt đối (không crop nghĩa là không mất tí chất lượng/độ phân giải nào).
+  const effectiveBoxes = boxes.length > 0 ? boxes : [{ x: 0, y: 0, width: 0, height: 0 }];
+  const boxesJson = JSON.stringify(effectiveBoxes).replace(/'/g, "''"); // escape cho PowerShell single-quote string
 
   // Lưu ý khi đọc: đây là chuỗi PowerShell, "$" là biến PowerShell (KHÔNG phải nội suy TypeScript) —
-  // chỉ các giá trị truyền qua tham số hàm này (sourceVideoUrl, signedUploadUrl...) được chèn thẳng
-  // vào chuỗi bằng nội suy TypeScript lúc build script, mọi "$xxx" còn lại chạy trên VM.
+  // chỉ các giá trị truyền qua tham số hàm này được chèn thẳng vào chuỗi bằng nội suy TypeScript lúc
+  // build script, mọi "$xxx" còn lại chạy trên VM.
   return `$ErrorActionPreference = 'Stop'
 
 # Capture lỗi tự kiểm soát độ dài (đầu + cuối) — phát hiện lúc test thật: để mặc định Azure/PowerShell
@@ -61,51 +72,74 @@ function Get-Diag($text, $label) {
   return "$label (dau): $head ... $label (cuoi): $tail"
 }
 
-try {
-  $work = 'C:\\RGBMoCap\\work'
-  if (Test-Path $work) { Remove-Item -Recurse -Force $work }
-  New-Item -ItemType Directory -Path $work | Out-Null
+$work = 'C:\\RGBMoCap\\work'
+if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+New-Item -ItemType Directory -Path $work | Out-Null
 
-  # -UseBasicParsing: KHÔNG dùng engine Internet Explorer để parse response (mặc định của
-  # Invoke-WebRequest trên PowerShell 5.1) — VM chưa chạy qua first-launch IE nên thiếu nó sẽ lỗi
-  # "Internet Explorer engine is not available". Dùng basic parsing là đủ, không cần .ParsedHtml.
-  Invoke-WebRequest -UseBasicParsing -Uri '${sourceVideoUrl}' -OutFile "$work\\input.mp4"
+# -UseBasicParsing: KHÔNG dùng engine Internet Explorer để parse response (mặc định của
+# Invoke-WebRequest trên PowerShell 5.1) — VM chưa chạy qua first-launch IE nên thiếu nó sẽ lỗi
+# "Internet Explorer engine is not available". Dùng basic parsing là đủ, không cần .ParsedHtml.
+Invoke-WebRequest -UseBasicParsing -Uri '${sourceVideoUrl}' -OutFile "$work\\input.mp4"
 
-  # SỬA (phát hiện lúc test thật, job #4/#5): "2>&1" gộp stderr vào output, cùng với
-  # "$ErrorActionPreference = 'Stop'" khiến PowerShell biến MỘT DÒNG LOG TIẾN TRÌNH BÌNH THƯỜNG (không
-  # phải lỗi) của CLI thành lỗi nghiêm trọng và DỪNG NGAY GIỮA CHỪNG — xác nhận thật bằng cách đọc trực
-  # tiếp thư mục $work\proj sau "thất bại": file kết quả SOMA/GEM-X thật đã có (reconstruct thực ra ĐANG
-  # chạy đúng), chỉ là PowerShell tưởng lỗi và throw sớm. KHÔNG dùng "2>&1" nữa — chỉ bắt stdout (nơi
-  # CLI in dòng JSON --json thật), để stderr (log tiến trình) chảy riêng, không bị PowerShell diễn giải
-  # thành lỗi.
-  Set-Location C:\\RGBMoCap
-  $reconstructOut = & .\\RGBMoCapCLI.cmd reconstruct "$work\\input.mp4" --model gemx --project "$work\\proj" --json | Out-String
-  $reconstructOut | Set-Content -Path "$work\\reconstruct_out.txt" -Encoding utf8
-  if ($reconstructOut -notmatch '"ok":\\s*true') { throw (Get-Diag $reconstructOut "reconstruct that bai") }
+$ffmpeg = 'C:\\RGBMoCap\\tools\\bin\\ffmpeg.exe'
+$blenderExe = 'C:\\RGBMoCap\\runtime_character\\blender.exe'
+$boxes = '${boxesJson}' | ConvertFrom-Json
+$results = @()
 
-  $exportOut = & .\\RGBMoCapCLI.cmd export "$work\\proj" --model gemx --format fbx --output-dir "$work\\export" --json | Out-String
-  $exportOut | Set-Content -Path "$work\\export_out.txt" -Encoding utf8
-  if ($exportOut -notmatch '"ok":\\s*true') { throw (Get-Diag $exportOut "export that bai") }
+for ($i = 0; $i -lt $boxes.Count; $i++) {
+  $personIndex = $i + 1
+  $box = $boxes[$i]
+  try {
+    $personWork = "$work\\p$personIndex"
+    New-Item -ItemType Directory -Path $personWork | Out-Null
+    $personVideo = "$personWork\\input.mp4"
 
-  $characterOut = & .\\RGBMoCapCLI.cmd character "$work\\proj" --model gemx --asset "C:\\RGBMoCap\\xbot-male-target.fbx" --output "$work\\result.fbx" --json | Out-String
-  $characterOut | Set-Content -Path "$work\\character_out.txt" -Encoding utf8
-  if ($characterOut -notmatch '"ok":\\s*true') { throw (Get-Diag $characterOut "character (retarget) that bai") }
+    if ($box.width -gt 0 -and $box.height -gt 0) {
+      # Đúng phát hiện verify thật: GEM-X không cần biết có nhiều người — chỉ cần KHÔNG THẤY người khác
+      # trong khung hình. Crop cứng theo toạ độ khách đã vẽ, không dùng cờ --find-person/--people nào.
+      & $ffmpeg -y -i "$work\\input.mp4" -vf "crop=$($box.width):$($box.height):$($box.x):$($box.y)" -c:v libx264 -crf 18 -an $personVideo
+      if (-not (Test-Path $personVideo)) { throw "ffmpeg crop khong tao duoc video cho nguoi $personIndex" }
+    } else {
+      Copy-Item "$work\\input.mp4" $personVideo
+    }
 
-  $pyScript = "$work\\fbx_to_glb.py"
-  @'
+    # SỬA (phát hiện lúc test thật, job #4/#5): "2>&1" gộp stderr vào output, cùng với
+    # "$ErrorActionPreference = 'Stop'" khiến PowerShell biến MỘT DÒNG LOG TIẾN TRÌNH BÌNH THƯỜNG (không
+    # phải lỗi) của CLI thành lỗi nghiêm trọng và DỪNG NGAY GIỮA CHỪNG. KHÔNG dùng "2>&1" nữa — chỉ bắt
+    # stdout (nơi CLI in dòng JSON --json thật), để stderr (log tiến trình) chảy riêng.
+    Set-Location C:\\RGBMoCap
+    $reconstructOut = & .\\RGBMoCapCLI.cmd reconstruct "$personVideo" --model gemx --project "$personWork\\proj" --json | Out-String
+    if ($reconstructOut -notmatch '"ok":\\s*true') { throw (Get-Diag $reconstructOut "reconstruct_p$personIndex that bai") }
+
+    $exportOut = & .\\RGBMoCapCLI.cmd export "$personWork\\proj" --model gemx --format fbx --output-dir "$personWork\\export" --json | Out-String
+    if ($exportOut -notmatch '"ok":\\s*true') { throw (Get-Diag $exportOut "export_p$personIndex that bai") }
+
+    $characterOut = & .\\RGBMoCapCLI.cmd character "$personWork\\proj" --model gemx --asset "C:\\RGBMoCap\\xbot-male-target.fbx" --output "$personWork\\result.fbx" --json | Out-String
+    if ($characterOut -notmatch '"ok":\\s*true') { throw (Get-Diag $characterOut "character_p$personIndex that bai") }
+
+    $pyScript = "$personWork\\fbx_to_glb.py"
+    @'
 ${FBX_TO_GLB_PYTHON}
 '@ | Set-Content -Path $pyScript -Encoding utf8
+    & $blenderExe -b -P $pyScript -- "$personWork\\result.fbx" "$personWork\\result.glb"
+    if (-not (Test-Path "$personWork\\result.glb")) { throw "Blender khong tao duoc result.glb cho nguoi $personIndex" }
 
-  $blenderExe = 'C:\\RGBMoCap\\runtime_character\\blender.exe'
-  & $blenderExe -b -P $pyScript -- "$work\\result.fbx" "$work\\result.glb"
-  if (-not (Test-Path "$work\\result.glb")) { throw "Blender khong tao duoc result.glb" }
+    # Xin signed upload URL ĐÚNG LÚC CẦN (không pre-generate — xem app/api/mocap/request-upload-url).
+    $callbackBody = ConvertTo-Json @{ jobId = ${jobId}; personIndex = $personIndex } -Compress
+    $callbackResp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri '${callbackUrl}' -Headers @{ 'Authorization' = 'Bearer ${vmCallbackSecret}'; 'Content-Type' = 'application/json' } -Body $callbackBody
+    $callbackJson = $callbackResp.Content | ConvertFrom-Json
+    if (-not $callbackJson.ok) { throw "khong xin duoc upload url cho nguoi $personIndex: $($callbackJson.error)" }
 
-  Invoke-WebRequest -UseBasicParsing -Method Put -Uri '${signedUploadUrl}' -InFile "$work\\result.glb" -ContentType 'model/gltf-binary' -Headers @{ 'x-upsert' = 'true'; 'cache-control' = 'max-age=3600' }
+    Invoke-WebRequest -UseBasicParsing -Method Put -Uri $callbackJson.uploadUrl -InFile "$personWork\\result.glb" -ContentType 'model/gltf-binary' -Headers @{ 'x-upsert' = 'true'; 'cache-control' = 'max-age=3600' }
 
-  Write-Output (ConvertTo-Json @{ ok = $true })
-} catch {
-  Write-Output (ConvertTo-Json @{ ok = $false; error = $_.Exception.Message })
-  exit 1
+    $results += @{ personIndex = $personIndex; ok = $true }
+  } catch {
+    # Mỗi người có try/catch RIÊNG — 1 người lỗi không dừng vòng lặp, ghi nhận lỗi rồi làm tiếp người sau
+    # (đúng quyết định user: báo "xong" kèm cảnh báo thay vì fail cả job nếu còn ít nhất 1 người OK).
+    $results += @{ personIndex = $personIndex; ok = $false; error = $_.Exception.Message }
+  }
 }
+
+Write-Output (ConvertTo-Json @{ ok = $true; personCount = $boxes.Count; results = $results } -Depth 6 -Compress)
 `;
 }

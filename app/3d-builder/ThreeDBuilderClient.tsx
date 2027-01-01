@@ -894,6 +894,26 @@ export default function ThreeDBuilderClient() {
       if (mocapPollRef.current) clearInterval(mocapPollRef.current);
     };
   }, []);
+  // THÊM (Phase 3 — hỗ trợ video nhiều người, xem kế hoạch) — kiến trúc "crop-theo-người" đã verify thật:
+  // GEM-X từ chối mọi cờ multi-person nhưng chạy bình thường nếu video CHỈ CÒN THẤY 1 người, nên khách tự
+  // vẽ khung quanh từng người TRƯỚC khi gửi — VM sẽ crop theo đúng khung đó rồi chạy pipeline 1-người hiện
+  // có ĐỘC LẬP cho từng khung. Toạ độ lưu dạng FRACTION (0..1), giống hệt armClickModal ở trên — quy đổi
+  // ra pixel gốc video chỉ lúc xác nhận (handleBoxDrawConfirm), vì kích thước hiển thị <img> trên màn hình
+  // khác kích thước thật của video.
+  const MOCAP_MAX_PERSONS = 6;
+  const [mocapMultiPersonMode, setMocapMultiPersonMode] = useState(false);
+  const [mocapBoxDrawModal, setMocapBoxDrawModal] = useState<{
+    file: File;
+    frameUrl: string;
+    nativeWidth: number;
+    nativeHeight: number;
+    boxes: { x: number; y: number; width: number; height: number }[];
+    drawStart: { x: number; y: number } | null;
+    drawCur: { x: number; y: number } | null;
+  } | null>(null);
+  type MocapPersonStatus = { personIndex: number; status: string; outputGlbUrl: string | null; errorMessage: string | null };
+  const [mocapAssignModal, setMocapAssignModal] = useState<{ persons: MocapPersonStatus[] } | null>(null);
+  const [mocapAssignSelections, setMocapAssignSelections] = useState<Record<number, string>>({});
   async function handleSam3dPhotoFile(file: File) {
     setSam3dPhotoError(null);
     setSam3dPhotoLoading(true);
@@ -935,8 +955,10 @@ export default function ThreeDBuilderClient() {
       setSam3dPhotoLoading(false);
     }
   }
-  // Poll /api/mocap/status mỗi 10 giây tới khi "done"/"failed" — job xử lý tay bởi Claude nên KHÔNG có
-  // webhook, chỉ còn cách hỏi lại định kỳ (xem kế hoạch Phase 1, mục "Quy trình xử lý 1 job").
+  // Poll /api/mocap/status mỗi 10 giây tới khi "done"/"failed" (pipeline tự động qua pg_cron, không có
+  // webhook — xem kế hoạch Phase 2, mục "app/api/mocap/cron-tick").
+  // SỬA (Phase 3 — nhiều người): `personCount > 1` → KHÔNG tự áp animation, hiện bảng cho khách tự gán
+  // (đúng quyết định đã chốt) — video 1 người (personCount<=1) giữ nguyên hành vi tự áp thẳng như cũ.
   function pollMocapJob(jobId: number, characterUrl: string) {
     if (mocapPollRef.current) clearInterval(mocapPollRef.current);
     mocapPollRef.current = setInterval(async () => {
@@ -944,10 +966,20 @@ export default function ThreeDBuilderClient() {
         const res = await fetch(`/api/mocap/status?jobId=${jobId}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error ?? "Không hỏi được trạng thái job");
-        if (data.status === "done" && data.outputGlbUrl) {
+        if (data.status === "done") {
           if (mocapPollRef.current) clearInterval(mocapPollRef.current);
-          await stageRef.current?.applyMocapAnimation(characterUrl, data.outputGlbUrl);
-          setMocapStatus("done");
+          const personCount: number = data.personCount ?? 1;
+          if (personCount > 1) {
+            setMocapAssignModal({ persons: data.persons ?? [] });
+            setMocapAssignSelections({});
+            // error_message ở đây (nếu có) là cảnh báo "X/Y người không xử lý được", KHÔNG phải job lỗi —
+            // vẫn set mocapStatus="done" (đúng quyết định "báo xong kèm cảnh báo" đã chốt).
+            setMocapError(data.errorMessage ?? null);
+            setMocapStatus("done");
+          } else if (data.outputGlbUrl) {
+            await stageRef.current?.applyMocapAnimation(characterUrl, data.outputGlbUrl);
+            setMocapStatus("done");
+          }
         } else if (data.status === "failed") {
           if (mocapPollRef.current) clearInterval(mocapPollRef.current);
           setMocapError(data.errorMessage ?? "Xử lý thất bại");
@@ -961,7 +993,9 @@ export default function ThreeDBuilderClient() {
       }
     }, 10000);
   }
-  async function handleMocapVideoFile(file: File) {
+  // Upload video + tạo job — tách riêng khỏi handleMocapVideoFile để dùng chung cho CẢ luồng 1-người cũ
+  // (boxes=[]) lẫn luồng nhiều người mới (boxes = khung khách vẽ, xem handleBoxDrawConfirm bên dưới).
+  async function submitMocapJob(file: File, boxes: { x: number; y: number; width: number; height: number }[]) {
     setMocapError(null);
     if (!selectedChar) {
       setMocapError("Chọn 1 nhân vật trước — tính năng này chỉ áp chuyển động lên nhân vật đã có, không tự tạo nhân vật mới.");
@@ -976,7 +1010,7 @@ export default function ThreeDBuilderClient() {
       const res = await fetch("/api/mocap/submit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ videoUrl }),
+        body: JSON.stringify({ videoUrl, boxes }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Không tạo được job");
@@ -986,6 +1020,126 @@ export default function ThreeDBuilderClient() {
       setMocapError(err instanceof Error ? err.message : "Có lỗi xảy ra");
       setMocapStatus("failed");
     }
+  }
+  // Đọc 1 khung hình đại diện (giây giữa video) từ file local bằng <video>+<canvas> ẩn, KHÔNG qua server —
+  // chỉ dùng để khách nhìn mà vẽ khung quanh từng người, không phải ảnh sẽ lưu/upload.
+  function extractVideoFrame(file: File): Promise<{ dataUrl: string; width: number; height: number }> {
+    return new Promise((resolve, reject) => {
+      const video = document.createElement("video");
+      video.preload = "metadata";
+      video.muted = true;
+      video.playsInline = true;
+      const objectUrl = URL.createObjectURL(file);
+      video.src = objectUrl;
+      const cleanup = () => URL.revokeObjectURL(objectUrl);
+      video.onloadedmetadata = () => {
+        video.currentTime = Math.min(1, (video.duration || 0) / 2);
+      };
+      video.onseeked = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          cleanup();
+          reject(new Error("Không tạo được canvas đọc khung hình"));
+          return;
+        }
+        ctx.drawImage(video, 0, 0);
+        const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+        cleanup();
+        resolve({ dataUrl, width: video.videoWidth, height: video.videoHeight });
+      };
+      video.onerror = () => {
+        cleanup();
+        reject(new Error("Không đọc được video để lấy khung hình"));
+      };
+    });
+  }
+  async function handleMocapVideoFile(file: File) {
+    if (!mocapMultiPersonMode) {
+      await submitMocapJob(file, []);
+      return;
+    }
+    setMocapError(null);
+    try {
+      const frame = await extractVideoFrame(file);
+      setMocapBoxDrawModal({
+        file,
+        frameUrl: frame.dataUrl,
+        nativeWidth: frame.width,
+        nativeHeight: frame.height,
+        boxes: [],
+        drawStart: null,
+        drawCur: null,
+      });
+    } catch (err) {
+      setMocapError(err instanceof Error ? err.message : "Không đọc được khung hình từ video");
+    }
+  }
+  // Vẽ khung bằng kéo-thả (mousedown → mousemove → mouseup) trên ảnh khung hình đại diện — toạ độ lưu
+  // dạng FRACTION (0..1) của <img> hiển thị, giống hệt cách handleArmClickImageClick đang làm ở trên, vì
+  // fraction không đổi dù <img> hiển thị to/nhỏ khác kích thước thật của video.
+  function handleBoxDrawMouseDown(e: React.MouseEvent<HTMLImageElement>) {
+    if (!mocapBoxDrawModal) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    setMocapBoxDrawModal({ ...mocapBoxDrawModal, drawStart: { x, y }, drawCur: { x, y } });
+  }
+  function handleBoxDrawMouseMove(e: React.MouseEvent<HTMLImageElement>) {
+    if (!mocapBoxDrawModal || !mocapBoxDrawModal.drawStart) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    setMocapBoxDrawModal({ ...mocapBoxDrawModal, drawCur: { x, y } });
+  }
+  function handleBoxDrawMouseUp() {
+    if (!mocapBoxDrawModal || !mocapBoxDrawModal.drawStart || !mocapBoxDrawModal.drawCur) return;
+    const { drawStart: s, drawCur: c } = mocapBoxDrawModal;
+    const x = Math.min(s.x, c.x);
+    const y = Math.min(s.y, c.y);
+    const width = Math.abs(c.x - s.x);
+    const height = Math.abs(c.y - s.y);
+    const next = { ...mocapBoxDrawModal, drawStart: null, drawCur: null };
+    // Bỏ qua khung quá nhỏ (click nhầm, không phải kéo thật) và chặn cứng ở MOCAP_MAX_PERSONS khung.
+    if (width > 0.03 && height > 0.03 && next.boxes.length < MOCAP_MAX_PERSONS) {
+      next.boxes = [...next.boxes, { x, y, width, height }];
+    }
+    setMocapBoxDrawModal(next);
+  }
+  function handleBoxDrawRemove(index: number) {
+    if (!mocapBoxDrawModal) return;
+    setMocapBoxDrawModal({ ...mocapBoxDrawModal, boxes: mocapBoxDrawModal.boxes.filter((_, i) => i !== index) });
+  }
+  function handleBoxDrawConfirm() {
+    if (!mocapBoxDrawModal) return;
+    const { file, nativeWidth, nativeHeight, boxes } = mocapBoxDrawModal;
+    // Quy đổi fraction → pixel GỐC của video (ffmpeg crop cần toạ độ pixel thật) — chẵn hoá width/height vì
+    // libx264 (yuv420p) yêu cầu kích thước chẵn, xem lib/mocap-vm-script.ts.
+    const pixelBoxes = boxes.map((b) => ({
+      x: Math.round(b.x * nativeWidth),
+      y: Math.round(b.y * nativeHeight),
+      width: Math.max(2, Math.round((b.width * nativeWidth) / 2) * 2),
+      height: Math.max(2, Math.round((b.height * nativeHeight) / 2) * 2),
+    }));
+    setMocapBoxDrawModal(null);
+    void submitMocapJob(file, pixelBoxes);
+  }
+  // Khách xác nhận bảng gán (mỗi người xử lý xong → 1 nhân vật trong cảnh hoặc "+ Tạo nhân vật mới") —
+  // áp ĐÚNG animation GLB của người đó lên đúng nhân vật được chọn, dùng bản "chờ sẵn sàng" vì nhân vật
+  // MỚI thêm (addCharacter) chưa chắc đã tải model .glb xong ngay khung hình kế tiếp.
+  function handleMocapAssignConfirm() {
+    if (!mocapAssignModal) return;
+    for (const p of mocapAssignModal.persons) {
+      if (p.status !== "done" || !p.outputGlbUrl) continue;
+      const selection = mocapAssignSelections[p.personIndex];
+      if (!selection) continue;
+      const targetUrl = selection === "__NEW__" ? addCharacter(allCharacterPresets[0]) : selection;
+      stageRef.current?.applyMocapAnimationWhenReady(targetUrl, p.outputGlbUrl);
+    }
+    setMocapAssignModal(null);
+    setMocapAssignSelections({});
   }
   // THÊM (phản hồi thật user: "thử cách A trước" — sau khi phân tích vì sao chân AI đoán đúng cao còn tay
   // luôn sai (occlusion/foreshortening/biến thiên tư thế nhiều hơn hẳn) — CÁCH KHÁC cho riêng TAY: thay vì
@@ -3727,9 +3881,19 @@ export default function ThreeDBuilderClient() {
       )}
       <div className="mt-1 border-t border-zinc-800 pt-2">
         <p className="mb-1.5 text-[11px] text-zinc-500">
-          Thử nghiệm: dò CHUYỂN ĐỘNG từ 1 video (không phải dáng tĩnh) và áp lên nhân vật đang chọn — xử lý trên máy chủ
-          GPU riêng, đội ngũ xử lý thủ công nên có thể mất vài giờ mới xong, không phải tức thời.
+          Dò CHUYỂN ĐỘNG từ 1 video (không phải dáng tĩnh) và áp lên nhân vật đang chọn — xử lý tự động trên
+          máy chủ GPU riêng, thường mất vài phút tuỳ độ dài video.
         </p>
+        <label className="mb-1.5 flex items-center gap-1.5 text-[11px] text-zinc-400">
+          <input
+            type="checkbox"
+            checked={mocapMultiPersonMode}
+            onChange={(e) => setMocapMultiPersonMode(e.target.checked)}
+            disabled={mocapStatus === "uploading" || mocapStatus === "pending" || mocapStatus === "processing"}
+            className="h-3.5 w-3.5 rounded border-zinc-600 bg-zinc-900 accent-fuchsia-500"
+          />
+          Video có nhiều người (tối đa {MOCAP_MAX_PERSONS}) — +5 credit/người thêm
+        </label>
         <button
           type="button"
           disabled={mocapStatus === "uploading" || mocapStatus === "pending" || mocapStatus === "processing"}
@@ -3744,8 +3908,9 @@ export default function ThreeDBuilderClient() {
                 ? "Đang xử lý..."
                 : "Chọn video chuyển động..."}
         </button>
-        {mocapStatus === "done" && <p className="mt-1 text-xs text-emerald-400">✓ Đã áp chuyển động lên nhân vật</p>}
-        {mocapError && <p className="mt-1 text-xs text-red-400">{mocapError}</p>}
+        {mocapStatus === "done" && !mocapAssignModal && <p className="mt-1 text-xs text-emerald-400">✓ Đã áp chuyển động lên nhân vật</p>}
+        {/* mocapStatus==="done" + còn mocapError = cảnh báo "X/Y người không xử lý được" (không phải lỗi job, xem pollMocapJob) — màu hổ phách thay vì đỏ. */}
+        {mocapError && <p className={`mt-1 text-xs ${mocapStatus === "done" ? "text-amber-400" : "text-red-400"}`}>{mocapError}</p>}
       </div>
       <input
         ref={mocapVideoFileInputRef}
@@ -5823,6 +5988,151 @@ export default function ThreeDBuilderClient() {
                 )}
               </div>
               {armClickError && <p className="mt-2 text-xs text-red-400">{armClickError}</p>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* THÊM (Phase 3 — hỗ trợ video nhiều người) — modal vẽ khung (kéo-thả) quanh từng người trên 1
+          khung hình đại diện của video TRƯỚC khi upload. Cùng khung hiển thị % vị trí như armClickModal ở
+          trên, chỉ khác là vẽ HÌNH CHỮ NHẬT (kéo-thả) thay vì click 1 điểm. */}
+      {mocapBoxDrawModal && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/70 p-6">
+          <div className="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
+              <h2 className="text-sm font-semibold text-zinc-100">Vẽ khung quanh từng người</h2>
+              <button
+                type="button"
+                onClick={() => setMocapBoxDrawModal(null)}
+                title="Đóng"
+                className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="overflow-y-auto p-5">
+              <p className="mb-3 text-xs text-zinc-400">
+                Kéo-thả chuột để vẽ 1 khung quanh mỗi người (tối đa {MOCAP_MAX_PERSONS}). Đã vẽ:{" "}
+                {mocapBoxDrawModal.boxes.length}/{MOCAP_MAX_PERSONS}.
+              </p>
+              <div className="relative inline-block select-none">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={mocapBoxDrawModal.frameUrl}
+                  alt=""
+                  draggable={false}
+                  onMouseDown={handleBoxDrawMouseDown}
+                  onMouseMove={handleBoxDrawMouseMove}
+                  onMouseUp={handleBoxDrawMouseUp}
+                  className="max-h-[60vh] max-w-full cursor-crosshair rounded-lg border border-zinc-700"
+                />
+                {mocapBoxDrawModal.boxes.map((b, i) => (
+                  <div
+                    key={i}
+                    className="pointer-events-none absolute border-2 border-fuchsia-400 bg-fuchsia-500/10"
+                    style={{ left: `${b.x * 100}%`, top: `${b.y * 100}%`, width: `${b.width * 100}%`, height: `${b.height * 100}%` }}
+                  >
+                    <span className="pointer-events-auto absolute -top-2.5 -left-2.5 flex h-5 w-5 items-center justify-center rounded-full bg-fuchsia-500 text-[10px] font-bold text-white">
+                      {i + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleBoxDrawRemove(i)}
+                      title="Xoá khung này"
+                      className="pointer-events-auto absolute -top-2.5 -right-2.5 flex h-5 w-5 items-center justify-center rounded-full bg-zinc-800 text-[10px] text-white hover:bg-red-600"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+                {mocapBoxDrawModal.drawStart && mocapBoxDrawModal.drawCur && (
+                  <div
+                    className="pointer-events-none absolute border-2 border-dashed border-fuchsia-300 bg-fuchsia-500/10"
+                    style={{
+                      left: `${Math.min(mocapBoxDrawModal.drawStart.x, mocapBoxDrawModal.drawCur.x) * 100}%`,
+                      top: `${Math.min(mocapBoxDrawModal.drawStart.y, mocapBoxDrawModal.drawCur.y) * 100}%`,
+                      width: `${Math.abs(mocapBoxDrawModal.drawCur.x - mocapBoxDrawModal.drawStart.x) * 100}%`,
+                      height: `${Math.abs(mocapBoxDrawModal.drawCur.y - mocapBoxDrawModal.drawStart.y) * 100}%`,
+                    }}
+                  />
+                )}
+              </div>
+              <div className="mt-3 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMocapBoxDrawModal(null)}
+                  className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:border-fuchsia-500"
+                >
+                  Huỷ
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBoxDrawConfirm}
+                  disabled={mocapBoxDrawModal.boxes.length < 2}
+                  className="rounded-lg bg-fuchsia-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-fuchsia-500 disabled:opacity-50"
+                >
+                  Xác nhận {mocapBoxDrawModal.boxes.length} người
+                </button>
+                {mocapBoxDrawModal.boxes.length === 1 && (
+                  <span className="text-[11px] text-zinc-500">Cần vẽ ít nhất 2 khung mới tính là nhiều người.</span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* THÊM (Phase 3 — hỗ trợ video nhiều người) — bảng khách TỰ GÁN nhân vật cho từng người xử lý xong
+          (đúng quyết định đã chốt: KHÔNG tự động tạo/gán nhân vật). Người lỗi hiện cảnh báo riêng — job vẫn
+          "xong" nếu còn ít nhất 1 người OK (xem lib/mocap-jobs.ts). */}
+      {mocapAssignModal && (
+        <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/70 p-6">
+          <div className="flex max-h-full w-full max-w-md flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
+              <h2 className="text-sm font-semibold text-zinc-100">Gán chuyển động cho từng người</h2>
+              <button
+                type="button"
+                onClick={() => setMocapAssignModal(null)}
+                title="Đóng"
+                className="flex h-7 w-7 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-800 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="overflow-y-auto p-5">
+              <div className="space-y-3">
+                {mocapAssignModal.persons.map((p) => (
+                  <div key={p.personIndex} className="rounded-lg border border-zinc-800 bg-zinc-950/50 p-2.5">
+                    <p className="mb-1.5 text-xs font-medium text-zinc-200">Người {p.personIndex}</p>
+                    {p.status === "done" && p.outputGlbUrl ? (
+                      <select
+                        value={mocapAssignSelections[p.personIndex] ?? ""}
+                        onChange={(e) =>
+                          setMocapAssignSelections((prev) => ({ ...prev, [p.personIndex]: e.target.value }))
+                        }
+                        className="w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200"
+                      >
+                        <option value="">— Chọn nhân vật —</option>
+                        {characters.map((c) => (
+                          <option key={c.url} value={c.url}>
+                            {c.name}
+                          </option>
+                        ))}
+                        <option value="__NEW__">+ Tạo nhân vật mới</option>
+                      </select>
+                    ) : (
+                      <p className="text-xs text-amber-400">⚠ Không xử lý được{p.errorMessage ? `: ${p.errorMessage}` : ""}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={handleMocapAssignConfirm}
+                className="mt-4 w-full rounded-lg bg-fuchsia-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-fuchsia-500"
+              >
+                Xác nhận
+              </button>
             </div>
           </div>
         </div>

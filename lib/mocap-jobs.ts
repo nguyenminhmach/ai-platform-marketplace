@@ -8,7 +8,7 @@
 
 import { getSupabaseAdmin } from "@/lib/supabase";
 import { refundCredit } from "@/lib/credit-system";
-import { buildMocapOrchestrationScript } from "@/lib/mocap-vm-script";
+import { buildMocapOrchestrationScript, type MocapPersonBox } from "@/lib/mocap-vm-script";
 import * as azure from "@/lib/azure-vm";
 
 const VM_START_TIMEOUT_MS = 10 * 60 * 1000;
@@ -25,9 +25,44 @@ type MocapJobRow = {
   output_glb_path: string | null;
   run_command_name: string | null;
   credit_tx_id: number | null;
+  person_boxes: MocapPersonBox[] | null;
+  person_count: number | null;
   stage_updated_at: string;
   created_at: string;
 };
+
+type MocapPersonRow = {
+  id: number;
+  job_id: number;
+  person_index: number;
+  status: string;
+  credit_tx_id: number | null;
+};
+
+type VmScriptResult = {
+  ok: boolean;
+  personCount: number;
+  results: { personIndex: number; ok: boolean; error?: string }[];
+};
+
+// Output thật của RunCommand lẫn RẤT NHIỀU dòng log tiến trình (reconstruct/ffmpeg/Blender) TRƯỚC dòng
+// JSON kết luận cuối cùng (script in bằng `ConvertTo-Json -Compress` nên luôn gói gọn 1 dòng duy nhất) —
+// dò NGƯỢC từ cuối, nhận dòng đầu tiên parse JSON thành công và có đủ field mong đợi.
+function parseVmScriptResult(output: string | undefined): VmScriptResult | null {
+  if (!output) return null;
+  const lines = output.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (typeof parsed.ok === "boolean" && Array.isArray(parsed.results)) return parsed as VmScriptResult;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 
 function ageMs(iso: string): number {
   return Date.now() - new Date(iso).getTime();
@@ -67,6 +102,9 @@ async function tryDeallocateAndAdvance(
   }
 }
 
+// Fail TOÀN BỘ job (không có người nào xử lý được, hoặc script crash trước khi in được JSON kết luận) —
+// hoàn credit của TẤT CẢ người đã trừ lúc submit (không chỉ credit_tx_id gốc của job), vì lúc submit mỗi
+// người (kể cả người 1) đã có giao dịch credit RIÊNG — xem app/api/mocap/submit.
 async function failJob(job: MocapJobRow, errorMessage: string): Promise<void> {
   const supabase = getSupabaseAdmin();
   await supabase
@@ -78,12 +116,27 @@ async function failJob(job: MocapJobRow, errorMessage: string): Promise<void> {
       stage_updated_at: new Date().toISOString(),
     })
     .eq("id", job.id);
-  if (job.credit_tx_id) {
+
+  const { data: persons } = await supabase
+    .from("mocap_job_persons")
+    .select("id, credit_tx_id")
+    .eq("job_id", job.id);
+  const txIds = (persons ?? []).map((p) => p.credit_tx_id).filter((id): id is number => !!id);
+  // Fallback cho job cũ/lỗi trước khi có mocap_job_persons (không nên xảy ra nữa, giữ an toàn).
+  if (txIds.length === 0 && job.credit_tx_id) txIds.push(job.credit_tx_id);
+
+  for (const txId of txIds) {
     try {
-      await refundCredit(job.credit_tx_id);
+      await refundCredit(txId);
     } catch (err) {
-      console.error(`[mocap-jobs] refundCredit lỗi cho job #${job.id}:`, err);
+      console.error(`[mocap-jobs] refundCredit lỗi cho job #${job.id}, tx #${txId}:`, err);
     }
+  }
+  if (persons && persons.length > 0) {
+    await supabase
+      .from("mocap_job_persons")
+      .update({ status: "failed", error_message: errorMessage, updated_at: new Date().toISOString() })
+      .eq("job_id", job.id);
   }
 }
 
@@ -142,25 +195,19 @@ export async function tickMocapJobs(): Promise<{ action: string; jobId?: number 
       const powerState = await azure.getPowerState();
       if (powerState !== "running") return { action: "waiting_vm_start", jobId: job.id };
 
-      const objectPath = `${job.user_id}/${job.id}.glb`;
-      const { data: signed, error: signedErr } = await supabase.storage
-        .from("mocap-results")
-        .createSignedUploadUrl(objectPath);
-      if (signedErr || !signed) {
-        await failJob(job, `Không tạo được signed upload url: ${signedErr?.message ?? "lỗi không rõ"}`);
-        await tryDeallocateAndAdvance(job, "done");
-        return { action: "signed_url_failed", jobId: job.id };
-      }
-
-      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-      if (!supabaseUrl) throw new Error("Thiếu NEXT_PUBLIC_SUPABASE_URL");
+      // SỬA (Phase 3 — nhiều người): không pre-generate signed URL nữa (số người N xử lý TUẦN TỰ, URL
+      // tạo trước cho người cuối có thể hết hạn) — script tự xin URL đúng lúc cần qua
+      // app/api/mocap/request-upload-url, xem buildMocapOrchestrationScript.
+      const siteUrl = process.env.NEXT_PUBLIC_SITE_URL;
+      const vmCallbackSecret = process.env.MOCAP_VM_CALLBACK_SECRET;
+      if (!siteUrl || !vmCallbackSecret) throw new Error("Thiếu NEXT_PUBLIC_SITE_URL/MOCAP_VM_CALLBACK_SECRET");
 
       const script = buildMocapOrchestrationScript({
         sourceVideoUrl: job.source_video_url,
-        supabaseUrl,
-        bucket: "mocap-results",
-        objectPath,
-        uploadToken: signed.token,
+        jobId: job.id,
+        boxes: job.person_boxes ?? [],
+        callbackUrl: `${siteUrl}/api/mocap/request-upload-url`,
+        vmCallbackSecret,
       });
       const runCommandName = `mocap-${job.id}`;
       await azure.dispatchRunCommand(runCommandName, script, JOB_RUN_TIMEOUT_SECONDS);
@@ -170,7 +217,6 @@ export async function tickMocapJobs(): Promise<{ action: string; jobId?: number 
         .update({
           stage: "job_running",
           run_command_name: runCommandName,
-          output_glb_path: objectPath,
           stage_updated_at: new Date().toISOString(),
         })
         .eq("id", job.id);
@@ -195,16 +241,83 @@ export async function tickMocapJobs(): Promise<{ action: string; jobId?: number 
       }
 
       if (result.state === "succeeded") {
-        const { data: publicUrlData } = supabase.storage.from("mocap-results").getPublicUrl(job.output_glb_path!);
-        await supabase
-          .from("mocap_jobs")
-          .update({
-            status: "done",
-            output_glb_url: publicUrlData.publicUrl,
-            stage: "stopping_after_success",
-            stage_updated_at: new Date().toISOString(),
-          })
-          .eq("id", job.id);
+        // Script LUÔN exit 0 và in 1 dòng JSON tổng kết dù có người lỗi hay không (mỗi người có try/catch
+        // riêng, xem buildMocapOrchestrationScript) — "failed" (exit khác 0) chỉ xảy ra nếu crash TRƯỚC
+        // khi in được dòng này (vd tải video gốc lỗi) — coi là fail TOÀN BỘ job, xử lý ở nhánh else.
+        const parsed = parseVmScriptResult(result.output);
+        if (!parsed || parsed.personCount === 0) {
+          await failJob(job, `Không đọc được kết quả xử lý: ${(result.output ?? "").slice(-2000) || "(không có output)"}`);
+        } else {
+          const { data: personRows } = await supabase
+            .from("mocap_job_persons")
+            .select("id, job_id, person_index, status, credit_tx_id")
+            .eq("job_id", job.id);
+          const byIndex = new Map<number, MocapPersonRow>((personRows ?? []).map((p) => [p.person_index, p]));
+
+          let doneCount = 0;
+          let failCount = 0;
+          for (const r of parsed.results) {
+            const row = byIndex.get(r.personIndex);
+            if (r.ok) {
+              doneCount++;
+              const objectPath = `${job.user_id}/${job.id}/person-${r.personIndex}.glb`;
+              const { data: publicUrlData } = supabase.storage.from("mocap-results").getPublicUrl(objectPath);
+              await supabase
+                .from("mocap_job_persons")
+                .update({
+                  status: "done",
+                  output_glb_path: objectPath,
+                  output_glb_url: publicUrlData.publicUrl,
+                  updated_at: new Date().toISOString(),
+                })
+                .eq("job_id", job.id)
+                .eq("person_index", r.personIndex);
+            } else {
+              failCount++;
+              await supabase
+                .from("mocap_job_persons")
+                .update({ status: "failed", error_message: r.error ?? "Không xử lý được", updated_at: new Date().toISOString() })
+                .eq("job_id", job.id)
+                .eq("person_index", r.personIndex);
+              // Hoàn credit RIÊNG của người này — không đụng tới credit người khác (đúng quyết định user).
+              if (row?.credit_tx_id) {
+                try {
+                  await refundCredit(row.credit_tx_id);
+                } catch (err) {
+                  console.error(`[mocap-jobs] refundCredit lỗi cho job #${job.id} person #${r.personIndex}:`, err);
+                }
+              }
+            }
+          }
+
+          if (doneCount === 0) {
+            // Không ai xử lý được — fail toàn bộ job (failJob tự hoàn lại các credit còn chưa hoàn).
+            await failJob(job, `0/${parsed.personCount} người xử lý được`);
+          } else {
+            const person1 = byIndex.get(1);
+            let outputGlbUrl: string | null = null;
+            if (person1) {
+              const { data: p1 } = await supabase
+                .from("mocap_job_persons")
+                .select("output_glb_url")
+                .eq("job_id", job.id)
+                .eq("person_index", 1)
+                .single();
+              outputGlbUrl = p1?.output_glb_url ?? null;
+            }
+            await supabase
+              .from("mocap_jobs")
+              .update({
+                status: "done",
+                output_glb_url: outputGlbUrl,
+                person_count: parsed.personCount,
+                error_message: failCount > 0 ? `${failCount}/${parsed.personCount} người không xử lý được` : null,
+                stage: "stopping_after_success",
+                stage_updated_at: new Date().toISOString(),
+              })
+              .eq("id", job.id);
+          }
+        }
       } else {
         // Lưu CẢ error lẫn output (log/stdout thật của script) — chỉ error thường rỗng/chung chung
         // (vd "executionState=Failed"), output mới có dòng JSON {"ok":false,"error":"..."} thật script in
