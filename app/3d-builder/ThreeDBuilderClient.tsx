@@ -605,6 +605,33 @@ export default function ThreeDBuilderClient() {
   }, []);
   const allCharacterPresets = [...CHARACTER_PRESETS, ...customPresets];
 
+  // THÊM (phản hồi thật user: "xuất file .glb khi nào cần chỉnh sửa thì tải lên 3D app") — tải lên LẠI 1
+  // file .glb đã xuất trước đó (nút ⬇ cạnh tên nhân vật, xem handleExportCharacterGlb) làm 1 nhân vật/đồ
+  // vật MỚI trong cảnh, thêm thẳng từ máy qua blob: URL — KHÔNG qua server/database (khác hẳn trang quản
+  // trị /admin/character-models, vốn lưu công khai dùng chung cho MỌI người dùng app). blob: URL chỉ tồn
+  // tại trong phiên trình duyệt hiện tại, mất khi tải lại trang — chấp nhận được vì mục đích là "chỉnh sửa
+  // nhanh trong 1 phiên làm việc", không phải lưu trữ lâu dài (muốn lưu lâu dài thì dùng /admin/character-models).
+  const localModelFileInputRef = useRef<HTMLInputElement | null>(null);
+  const importAsPropRef = useRef(false);
+  const [importLocalModelError, setImportLocalModelError] = useState<string | null>(null);
+  function handleImportLocalModelFile(file: File) {
+    setImportLocalModelError(null);
+    if (!file.name.toLowerCase().endsWith(".glb")) {
+      setImportLocalModelError("Chỉ nhận file .glb");
+      return;
+    }
+    const isProp = importAsPropRef.current;
+    const blobUrl = URL.createObjectURL(file);
+    const preset: CharacterPreset = {
+      key: `local-${Date.now()}`,
+      label: file.name.replace(/\.glb$/i, ""),
+      color: CUSTOM_MODEL_COLORS[Math.floor(Math.random() * CUSTOM_MODEL_COLORS.length)],
+      modelUrl: blobUrl,
+      ...(isProp ? { rawScale: true, scale: 1 } : {}),
+    };
+    addCharacter(preset);
+  }
+
   // SỬA (phản hồi thật user: "tiếp tục làm tiếp thư viện dáng") — danh sách dáng ADMIN đã lưu sẵn vào
   // database (xem lib/custom-poses.ts/app/api/poses), đọc qua route CÔNG KHAI /api/poses — y hệt cách
   // customPresets ở trên đọc model nhân vật admin thêm sẵn. Đây là "thư viện" DÙNG CHUNG cho mọi user,
@@ -1982,6 +2009,26 @@ export default function ThreeDBuilderClient() {
   // copy theo, vì 2 map này đánh theo url, không nằm trong PositionedCharacter. KHÔNG copy việc đã gán vào
   // path (targetUrl/secondaryTargetUrls sống trong pathsRef bên LocationPositionStage3D.tsx, không phải
   // state cha) — tự ý kéo bản sao vào đi chung path gốc dễ gây bất ngờ hơn là hữu ích.
+  // THÊM (phản hồi thật user: "xuất file .glb khi nào cần chỉnh sửa thì tải lên 3D app" — sau khi áp
+  // chuyển động từ Video → 3D Animation, muốn TẢI VỀ MÁY được cả nhân vật lẫn chuyển động thành 1 file
+  // .glb duy nhất, để sau này tải lên lại (xem handleImportLocalCharacterFile) và tiếp tục chỉnh sửa mà
+  // không cần chạy lại pipeline video → tốn credit/thời gian lần nữa) — tái dùng exportCharacterGlb mới
+  // thêm ở LocationPositionStage3D.tsx, chỉ còn việc tải file xuống ở đây.
+  const [exportCharGlbError, setExportCharGlbError] = useState<string | null>(null);
+  async function handleExportCharacterGlb(url: string) {
+    setExportCharGlbError(null);
+    try {
+      const blob = await stageRef.current?.exportCharacterGlb(url);
+      if (!blob) throw new Error("Không xuất được — thử lại sau khi model tải xong.");
+      const char = characters.find((c) => c.url === url);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${char?.name ?? "nhan-vat"}.glb`;
+      a.click();
+    } catch (err) {
+      setExportCharGlbError(err instanceof Error ? err.message : "Có lỗi xảy ra");
+    }
+  }
   function duplicateCharacter(url: string) {
     const source = characters.find((c) => c.url === url);
     if (!source) return;
@@ -2494,11 +2541,37 @@ export default function ThreeDBuilderClient() {
   // 1 hàm dùng chung, vì tab "Props" cần layout Y HỆT tab "Characters" (chỉ khác tiêu đề + danh sách
   // preset) — characters/props cùng sống chung 1 mảng `characters` state (xem addCharacter/PROP_PRESETS),
   // nên danh sách "Đã đặt trong cảnh" tự động gộp cả người lẫn đồ vật, không cần tách riêng.
-  function renderAddItemsPanel(heading: string, addLabel: string, presets: CharacterPreset[]) {
+  function renderAddItemsPanel(heading: string, addLabel: string, presets: CharacterPreset[], isPropTab = false) {
     return (
       <>
         <h2 className="mb-3 text-sm font-semibold text-zinc-200">{heading}</h2>
         <p className="mb-2 text-xs text-zinc-500">{addLabel}</p>
+        {/* THÊM (user: "xuất file .glb khi nào cần chỉnh sửa thì tải lên 3D app") — tải lên LẠI 1 file
+            .glb đã xuất trước đó (qua nút ⬇ cạnh tên nhân vật) để tiếp tục chỉnh sửa, KHÔNG qua server
+            (blob: URL cục bộ trong trình duyệt, chỉ tồn tại tới khi tải lại trang — khác hẳn trang quản
+            trị /admin/character-models vốn lưu công khai cho MỌI người dùng app). */}
+        <button
+          type="button"
+          onClick={() => {
+            importAsPropRef.current = isPropTab;
+            localModelFileInputRef.current?.click();
+          }}
+          className="mb-3 w-full rounded-lg border-2 border-dashed border-zinc-700 px-3 py-2 text-xs font-medium text-zinc-400 hover:border-fuchsia-500 hover:text-zinc-200"
+        >
+          ⬆ Tải lên từ máy (.glb)
+        </button>
+        <input
+          ref={localModelFileInputRef}
+          type="file"
+          accept=".glb"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) handleImportLocalModelFile(file);
+          }}
+        />
+        {importLocalModelError && <p className="mb-3 text-xs text-red-400">{importLocalModelError}</p>}
         <div className="mb-6 grid grid-cols-2 gap-3">
           {presets.map((preset) => (
             <button
@@ -4104,7 +4177,7 @@ export default function ThreeDBuilderClient() {
     ) : activeTab === "pose-library" ? (
       poseLibraryTabBody
     ) : activeTab === "props" ? (
-      renderAddItemsPanel("Props", "Add Props", PROP_PRESETS)
+      renderAddItemsPanel("Props", "Add Props", PROP_PRESETS, true)
     ) : activeTab === "cameras" ? (
       <>
         <p className="mb-3 text-xs text-zinc-500">All</p>
@@ -4203,9 +4276,20 @@ export default function ThreeDBuilderClient() {
             <button type="button" onClick={startRenameChar} className="text-zinc-400 hover:text-zinc-100" title="Đổi tên">
               ✎
             </button>
+            {/* THÊM (user: "xuất file .glb khi nào cần chỉnh sửa thì tải lên 3D app") — tải về máy 1 file
+                .glb chứa cả mesh/khung xương LẪN mọi chuyển động (kể cả mocap) đang áp cho nhân vật này. */}
+            <button
+              type="button"
+              onClick={() => handleExportCharacterGlb(selectedChar.url)}
+              className="text-zinc-400 hover:text-zinc-100"
+              title="Xuất nhân vật (.glb)"
+            >
+              ⬇
+            </button>
           </div>
         )}
       </div>
+      {exportCharGlbError && <p className="mb-2 text-xs text-red-400">{exportCharGlbError}</p>}
 
       {/* SỬA (phản hồi thật user: "làm thêm nút gộp nhân vật ngay tại dưới nút tên nhân vật... khi ta
           muốn gộp 2 nhân vật lại với nhau" — xác nhận qua AskUserQuestion: "gộp" = di chuyển/xoay CÙNG

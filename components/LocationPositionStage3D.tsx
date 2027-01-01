@@ -3,6 +3,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { clone as cloneSkeleton } from "three/examples/jsm/utils/SkeletonUtils.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
@@ -659,6 +660,9 @@ export type LocationPositionStage3DHandle = {
   // bảng gán nhiều người (xem kế hoạch Phase 3): model .glb tải bất đồng bộ, chưa chắc có mixer ngay khung
   // hình kế tiếp — copy đúng khung poll của applyEstimatedPoseWhenReady/setCharacterMotionWhenReady.
   applyMocapAnimationWhenReady: (characterUrl: string, glbUrl: string) => void;
+  // Xuất nhân vật hiện tại (mesh + skeleton + MỌI clip đã áp) thành 1 file .glb để tải lên lại sau này —
+  // xem ghi chú đầy đủ ở khai báo hàm. null = nhân vật chưa sẵn sàng/không tìm thấy trong cảnh.
+  exportCharacterGlb: (characterUrl: string) => Promise<Blob | null>;
   // SỬA (phản hồi thật user: kéo thanh trượt thời gian, nhân vật phải dừng khi ra khỏi khoảng động tác) —
   // ghim action đang chạy của nhân vật vào đúng mốc giây timeInClipS (tính từ lúc clip bắt đầu), dùng khi
   // scrub playhead trên timeline — xem seekCharacterMotion.
@@ -6716,6 +6720,38 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
     tryApply();
   }
 
+  // THÊM (phản hồi thật user: "xuất file .glb khi nào cần chỉnh sửa thì tải lên 3D app" — sau khi dùng
+  // Video → 3D Animation, muốn LƯU LẠI được cả nhân vật (mesh+khung xương) LẪN chuyển động mocap đã áp
+  // thành 1 file .glb duy nhất, để sau này tải lên lại (xem importLocalCharacterModel ở ThreeDBuilderClient)
+  // và tiếp tục chỉnh sửa — khác hẳn `output_glb_url` của job mocap (chỉ có khung xương trần, không có
+  // mesh/hình dáng, xem fbx_to_glb_anim.py) — export này lấy ĐÚNG group nhân vật đang hiển thị thật trong
+  // cảnh (mesh + skeleton ở TƯ THẾ/tỉ lệ hiện tại) cùng TẤT CẢ clip đã từng áp (kể cả GEM-X Mocap), không
+  // chỉ riêng clip đang phát — tải lên lại sẽ thấy đủ mọi động tác trong panel "Motions" như cũ.
+  async function exportCharacterGlb(characterUrl: string): Promise<Blob | null> {
+    const group = findCharacterGroupByUrl(characterUrl);
+    const entry = motionMixersRef.current.get(characterUrl);
+    if (!group) return null;
+    // Nhân bản riêng (cloneSkeleton — xử lý đúng SkinnedMesh/skeleton, clone thường của Object3D không làm
+    // được) để xoá bớt quả cầu IK (isIKHandle, chỉ có ý nghĩa lúc đang chỉnh dáng tay trong app, xuất ra
+    // ngoài vô nghĩa) mà KHÔNG đụng vào group thật đang hiển thị trong cảnh.
+    const clone = cloneSkeleton(group) as THREE.Group;
+    const toRemove = clone.children.filter((c) => c.userData.isIKHandle === true);
+    for (const c of toRemove) clone.remove(c);
+    const exporter = new GLTFExporter();
+    const animations = entry?.clips ?? [];
+    return new Promise((resolve, reject) => {
+      exporter.parse(
+        clone,
+        (result) => {
+          if (result instanceof ArrayBuffer) resolve(new Blob([result], { type: "model/gltf-binary" }));
+          else resolve(new Blob([JSON.stringify(result)], { type: "application/json" }));
+        },
+        (err) => reject(err instanceof Error ? err : new Error(String(err))),
+        { binary: true, animations, onlyVisible: true }
+      );
+    });
+  }
+
   // SỬA (phản hồi thật user, video mẫu topview.ai: "khi thanh trượt thời gian trượt qua thời gian chuyển
   // động nhân vật phải dừng" — kéo playhead trên timeline, nhân vật phải hiện ĐÚNG dáng tại đúng mốc giây
   // đó, dừng hẳn khi playhead ra khỏi khoảng gán cho động tác) — ghim action ĐANG CHẠY của nhân vật này vào
@@ -8337,6 +8373,7 @@ export const LocationPositionStage3D = forwardRef<LocationPositionStage3DHandle,
       getCharacterMirrorAvailable,
       applyMocapAnimation,
       applyMocapAnimationWhenReady,
+      exportCharacterGlb,
       seekCharacterMotion,
       setPathTarget,
       renderCameraSnapshot,
