@@ -128,7 +128,11 @@ ${FBX_TO_GLB_PYTHON}
     $callbackBody = ConvertTo-Json @{ jobId = ${jobId}; personIndex = $personIndex } -Compress
     $callbackResp = Invoke-WebRequest -UseBasicParsing -Method Post -Uri '${callbackUrl}' -Headers @{ 'Authorization' = 'Bearer ${vmCallbackSecret}'; 'Content-Type' = 'application/json' } -Body $callbackBody
     $callbackJson = $callbackResp.Content | ConvertFrom-Json
-    if (-not $callbackJson.ok) { throw "khong xin duoc upload url cho nguoi $personIndex: $($callbackJson.error)" }
+    # SỬA (phát hiện lúc test thật, job #9): "$personIndex:" trong chuỗi PowerShell bị hiểu nhầm là cú
+    # pháp scope/ổ đĩa (vd "$env:PATH") vì dấu ":" đứng ngay sau tên biến — lỗi parse NGAY LÚC TẢI SCRIPT
+    # (ParserError: InvalidVariableReferenceWithDrive), khiến TOÀN BỘ job fail ngay tức khắc, chưa chạy
+    # được dòng nào. Dùng \${personIndex} (dấu ngoặc nhọn phân định rõ tên biến) để hết nhập nhằng.
+    if (-not $callbackJson.ok) { throw "khong xin duoc upload url cho nguoi \${personIndex}: $($callbackJson.error)" }
 
     Invoke-WebRequest -UseBasicParsing -Method Put -Uri $callbackJson.uploadUrl -InFile "$personWork\\result.glb" -ContentType 'model/gltf-binary' -Headers @{ 'x-upsert' = 'true'; 'cache-control' = 'max-age=3600' }
 
